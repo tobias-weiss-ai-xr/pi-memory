@@ -169,21 +169,39 @@ Use both: `memory_search` for experiential knowledge, `graphiti_search` for stru
 
 ## Testing
 
-```bash
-# Install test dependencies
-npm install
+Runs on [Bun's native test runner](https://bun.sh/docs/cli/test) with property-based tests via [fast-check](https://fast-check.dev/).
 
-# Run the 22 unit tests
-npx tsx src/tests.ts
+```bash
+# Install dependencies
+bun install
+
+# Run the suite (unit + integration + property tests)
+bun test
+
+# Run in watch mode while developing
+bun test --watch
+
+# Run with coverage report (src/store.ts ≈ 74% lines)
+bun test --coverage
 ```
 
-Tests cover: `suggestedImportance`, `formatMemory`, TTL config, max context config, export/import, and store operations.
+```bash
+# TypeScript check
+bun run typecheck
+```
+
+### Layout
+
+- `src/store.test.ts` — unit & integration tests for the store API (`bun:test`, clearly separated suites, per-suite store isolation)
+- `src/property.test.ts` — property-based tests that assert invariants (bounds, monotonicity, lossless highlighting) over hundreds of randomized inputs
+
+Tests cover: `suggestedImportance`, `formatMemory`, TTL / max-context config, `applyImportanceDecay`, `highlightMatches`, relevance scoring, export/import, dedup, `pruneOldMemories`, store persistence & corruption recovery, and store edge cases.
 
 ## Development
 
 ```bash
 # TypeScript check
-npx tsc --noEmit
+bun run typecheck
 
 # Install local changes
 pi install .
