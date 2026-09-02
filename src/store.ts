@@ -30,6 +30,10 @@ export interface MemoryEntry {
   sessionId?: string;          // pi session ID if available
   filePaths?: string[];        // related source files
   importance: number;          // 1-5, 5 = most important
+  tier?: string;               // memory tier: session, episodic, long-term
+  tier_timestamp?: string;     // when promoted to current tier
+  access_count?: number;       // number of times accessed
+  last_accessed?: string;      // ISO 8601 timestamp
 }
 
 export interface MemoryStore {
@@ -54,6 +58,55 @@ function ensureDir(dir: string = BASE_DIR): void {
 let cachedStore: MemoryStore | null = null;
 let saveTimeout: ReturnType<typeof setTimeout> | null = null;
 let isDirty = false;
+
+// Access tracking for rate-distortion forgetting and tier promotion
+const accessCounts: Map<string, number> = new Map();
+const lastAccessed: Map<string, string> = new Map();
+
+/**
+ * Record an access to a memory entry (for tier promotion and forgetting heuristics)
+ */
+export function recordAccess(id: string): void {
+  const current = accessCounts.get(id) || 0;
+  accessCounts.set(id, current + 1);
+  lastAccessed.set(id, new Date().toISOString());
+  // Persist to disk (behind a timeout to batch)
+  scheduleAccessPersist();
+}
+
+/**
+ * Get access count for an entry
+ */
+export function getAccessCount(id: string): number {
+  return accessCounts.get(id) || 0;
+}
+
+/**
+ * Get last accessed timestamp for an entry
+ */
+export function getLastAccessed(id: string): string | null {
+  return lastAccessed.get(id) || null;
+}
+
+let accessPersistTimeout: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleAccessPersist(): void {
+  if (accessPersistTimeout) return;
+  accessPersistTimeout = setTimeout(() => {
+    const data = {
+      accessCounts: Object.fromEntries(accessCounts),
+      lastAccessed: Object.fromEntries(lastAccessed),
+    };
+    try {
+      const fs = require("node:fs");
+      const accessFile = path.join(BASE_DIR, "access-tracking.json");
+      fs.writeFileSync(accessFile, JSON.stringify(data), "utf-8");
+    } catch {
+      // Best effort
+    }
+    accessPersistTimeout = null;
+  }, 1000);
+}
 
 /**
  * Load the store from disk (once, then cached in memory).
