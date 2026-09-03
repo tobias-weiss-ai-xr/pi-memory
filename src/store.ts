@@ -32,6 +32,11 @@ export interface MemoryEntry {
   importance: number;          // 1-5, 5 = most important
   suspicious?: boolean;        // flagged by injection heuristics (poisoning hardening)
   suspicionReasons?: string[]; // which patterns matched
+  supersedes?: string;         // id of the entry this one replaces (newest claim wins)
+  superseded_by?: string;      // id of the replacement (set on the stale entry)
+  superseded_at?: string;      // ISO 8601 when superseded
+  valid_from?: string;         // ISO 8601: claim valid from (defaults to timestamp)
+  valid_until?: string;        // ISO 8601: claim lapses (explicit expiry, e.g. migrations)
   tier?: string;               // memory tier: session, episodic, long-term
   tier_timestamp?: string;     // when promoted to current tier
   access_count?: number;       // number of times accessed
@@ -360,10 +365,13 @@ export function storeMemory(
   // Check for duplicate by topic + project + category. Dedup applies across
   // AND within sessions: a repeated topic+category is an update intent, and
   // unbounded same-session writes previously enabled importance-flooding.
+  // Superseded entries are skipped: post-correction stores merge into the
+  // ACTIVE claim, never resurrect the stale one.
   const existing = store.entries.findIndex(e =>
     e.topic === entry.topic &&
     e.project === project &&
-    e.category === entry.category
+    e.category === entry.category &&
+    !e.superseded_by
   );
 
   const now = new Date().toISOString();
@@ -493,18 +501,23 @@ export function getBackupDir(): string {
  *  - Matches if ANY query word appears as a word boundary in topic/content/tags/project
  *  - Prefix matching: "net" matches "network", "networking"
  *  - Topic matches weighted higher than content matches
- *  - Multi-word queries: entries matching MORE terms rank higher
+ *  - Multi-word queries: IDF-weighted — matching a rare term contributes more
+ *
+ * Temporal validity: superseded and expired entries are excluded by default
+ * (newest claim wins; pass includeSuperseded for audit/forensics).
  *
  * @param query - Search string. Empty returns all entries sorted by relevance.
  * @param limit - Max results (default 20)
+ * @param opts  - includeSuperseded: also return superseded/expired entries
  */
-export function searchMemories(query: string, limit = 20): MemoryEntry[] {
+export function searchMemories(query: string, limit = 20, opts?: { includeSuperseded?: boolean }): MemoryEntry[] {
   const store = load();
   const q = query.toLowerCase().trim();
 
-  // Empty query returns all, sorted by relevance
+  // Empty query returns all, sorted by relevance (validity-filtered)
   if (!q) {
     return store.entries
+      .filter(e => opts?.includeSuperseded || isActive(e))
       .map(e => ({ entry: e, score: relevanceScore(e) }))
       .sort((a, b) => b.score - a.score)
       .slice(0, limit)
@@ -526,6 +539,7 @@ export function searchMemories(query: string, limit = 20): MemoryEntry[] {
   const totalIdf = termIdf.reduce((a, b) => a + b, 0) || 1;
 
   const hits = store.entries
+    .filter(e => opts?.includeSuperseded || isActive(e))
     .map(e => {
       let matchedIdf = 0;
       for (let i = 0; i < terms.length; i++) {
@@ -533,7 +547,12 @@ export function searchMemories(query: string, limit = 20): MemoryEntry[] {
       }
       if (matchedIdf === 0) return null;
       const weightedRatio = matchedIdf / totalIdf;
-      const score = relevanceScore(e) * (0.4 + 0.6 * weightedRatio);
+      // Match-quality curve: a full match keeps 100% of its relevance score;
+      // partial matches fall off sharply (superslinear) so that matching MORE
+      // query terms beats raw importance edge. Contract (TaskFleet pin):
+      // full 2-term match must outrank a single-term 5★ entry. Single-term
+      // queries all have ratio 1.0 → pure importance×recency ordering.
+      const score = relevanceScore(e) * (0.25 + 0.75 * Math.pow(weightedRatio, 1.5));
       return { entry: e, score };
     })
     .filter((x): x is NonNullable<typeof x> => x !== null)
@@ -726,12 +745,13 @@ export function getContextMemories(project: string, limit = 8): MemoryEntry[] {
   const seenTopics = new Set<string>();
 
   // Project memories: all high-importance (>=3) + recent medium-importance (>=2).
-  // Suspicious (poisoning-flagged) entries are never auto-served.
+  // Suspicious (poisoning-flagged) and superseded/expired entries are never auto-served.
   const projectMemories = store.entries
     .filter(e =>
       e.project === project &&
       e.importance >= 2 &&
       !e.suspicious &&
+      isActive(e) &&
       !seenTopics.has(e.topic)
     )
     .sort((a, b) => relevanceScore(b) - relevanceScore(a));
@@ -743,6 +763,7 @@ export function getContextMemories(project: string, limit = 8): MemoryEntry[] {
       e.importance >= 4 &&
       (e.category === "warning" || e.category === "decision") &&
       !e.suspicious &&
+      isActive(e) &&
       !seenTopics.has(e.topic)
     )
     .sort((a, b) => relevanceScore(b) - relevanceScore(a));
@@ -999,6 +1020,81 @@ export function updateMemory(id: string, updates: Partial<Omit<MemoryEntry, "id"
   auditEvent("update", store.entries[idx]);
   markDirty(store);
   return store.entries[idx];
+}
+
+/**
+ * Entry has been replaced by a newer claim (excluded from default retrieval;
+ * still in the store for audit/forensics — use search opts.includeSuperseded).
+ */
+export function isSuperseded(e: MemoryEntry): boolean {
+  return !!e.superseded_by;
+}
+
+/**
+ * Entry's explicit validity window has lapsed (valid_until in the past).
+ * "Migration completes Friday"-style facts age out without a TTL prune.
+ */
+export function isExpired(e: MemoryEntry): boolean {
+  return !!e.valid_until && new Date(e.valid_until).getTime() < Date.now();
+}
+
+/** Entry is retrievable by default: neither superseded nor expired. */
+export function isActive(e: MemoryEntry): boolean {
+  return !isSuperseded(e) && !isExpired(e);
+}
+
+export interface SupersedeResult {
+  replacement: MemoryEntry;
+  superseded: MemoryEntry;
+}
+
+/**
+ * Supersede an entry (TEPA / "Temporal Validity in Retrieval Memory" pattern):
+ * create a NEW entry carrying the corrected claim and mark the old one as
+ * replaced. The stale fact stops surfacing in search/context immediately,
+ * but stays in the store with a full audit chain (supersedes / superseded_by).
+ *
+ * Deliberately bypasses storeMemory's dedup: a supersede of entry X must
+ * create a successor even when topic+project+category match X.
+ *
+ * @param oldId       - id of the entry being replaced
+ * @param replacement - new claim; unspecified fields inherit from the old entry
+ * @returns null if oldId does not exist
+ */
+export function supersedeMemory(
+  oldId: string,
+  replacement: Partial<Pick<MemoryEntry, "category" | "topic" | "content" | "tags" | "importance" | "valid_until">> & { project?: string; cwd?: string }
+): SupersedeResult | null {
+  const store = load();
+  const old = store.entries.find(e => e.id === oldId);
+  if (!old) return null;
+
+  const now = new Date().toISOString();
+  const project = (replacement.project || old.project).toLowerCase();
+  const suspicionReasons = scanSuspicious(replacement.content || "");
+
+  const newEntry: MemoryEntry = {
+    id: generateId(),
+    timestamp: now,
+    project,
+    sessionId: getSessionId(),
+    category: replacement.category ?? old.category,
+    topic: replacement.topic ?? old.topic,
+    content: replacement.content ?? old.content,
+    tags: replacement.tags ?? old.tags,
+    importance: replacement.importance ?? old.importance,
+    ...(replacement.valid_until ? { valid_until: replacement.valid_until } : {}),
+    supersedes: old.id,
+    ...(suspicionReasons.length > 0 ? { suspicious: true, suspicionReasons } : {}),
+  };
+
+  old.superseded_by = newEntry.id;
+  old.superseded_at = now;
+  store.entries.push(newEntry);
+
+  auditEvent("supersede", newEntry, { supersededId: old.id });
+  markDirty(store);
+  return { replacement: newEntry, superseded: old };
 }
 
 /**

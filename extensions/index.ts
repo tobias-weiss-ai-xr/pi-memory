@@ -26,6 +26,7 @@ import {
   getPromptDir,
   deleteMemory,
   updateMemory,
+  supersedeMemory,
   exportMemories,
   importMemories,
   pruneOldMemories,
@@ -161,15 +162,16 @@ export default function (pi: ExtensionAPI) {
       limit: Type.Optional(Type.Number({ description: "Max results (default 10)" })),
       category: Type.Optional(Type.String({ description: "Filter by category: insight, pattern, decision, warning, todo" })),
       project: Type.Optional(Type.String({ description: "Filter by project name" })),
+      includeSuperseded: Type.Optional(Type.Boolean({ description: "Also return superseded/expired entries (audit/forensics; excluded by default)" })),
     }),
     async execute(
       _id: string,
-      params: { query: string; limit?: number; category?: string; project?: string },
+      params: { query: string; limit?: number; category?: string; project?: string; includeSuperseded?: boolean },
       _sig: AbortSignal | undefined,
       _up: AgentToolUpdateCallback<any> | undefined,
       _ctx: ExtensionContext,
     ): Promise<AgentToolResult<any>> {
-      let results = searchMemories(params.query, params.limit || 10);
+      let results = searchMemories(params.query, params.limit || 10, { includeSuperseded: params.includeSuperseded });
 
       if (params.category) {
         results = results.filter(r => r.category === params.category);
@@ -307,17 +309,18 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "memory_update",
     label: "Memory Update",
-    description: "Update an existing memory entry by ID. Use when you need to correct or supplement a previously stored memory.",
+    description: "Update an existing memory entry by ID, or (supersede=true) replace a stale fact with a corrected claim — the old entry stops surfacing but stays for audit. Use supersede when a memory is wrong or outdated, plain update to supplement.",
     promptSnippet: "memory_update: Update or supplement an existing memory entry",
     parameters: Type.Object({
       id: Type.String({ description: "ID of the memory to update (from memory_search results)" }),
       content: Type.Optional(Type.String({ description: "New content (replace existing)" })),
       importance: Type.Optional(Type.Number({ description: "New importance 1-5" })),
       tags: Type.Optional(Type.String({ description: "New comma-separated tags" })),
+      supersede: Type.Optional(Type.Boolean({ description: "Create a corrected replacement entry that supersedes this one (for wrong/outdated facts), instead of editing in place" })),
     }),
     async execute(
       _id: string,
-      params: { id: string; content?: string; importance?: number; tags?: string },
+      params: { id: string; content?: string; importance?: number; tags?: string; supersede?: boolean },
       _sig: AbortSignal | undefined,
       _up: AgentToolUpdateCallback<any> | undefined,
       _ctx: ExtensionContext,
@@ -326,6 +329,17 @@ export default function (pi: ExtensionAPI) {
       if (params.content) updates.content = params.content;
       if (params.importance) updates.importance = Math.min(5, Math.max(1, params.importance));
       if (params.tags) updates.tags = params.tags.split(",").map(t => t.trim()).filter(Boolean);
+
+      if (params.supersede) {
+        const sup = supersedeMemory(params.id, updates);
+        if (!sup) {
+          return textResult(`Memory ${params.id} not found. Use memory_search to find valid IDs.`);
+        }
+        if (_ctx?.hasUI) {
+          _ctx.ui.notify(`\u{1F9E0} Superseded: ${sup.superseded.topic} → ${sup.replacement.topic}`, "info");
+        }
+        return textResult(`Superseded ${params.id} with ${sup.replacement.id}: ${sup.replacement.topic}. The old entry no longer surfaces in searches.`);
+      }
 
       const result = updateMemory(params.id, updates);
       if (!result) {

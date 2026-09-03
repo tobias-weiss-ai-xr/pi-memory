@@ -11,5 +11,5 @@
     "declaration": true,
     "resolveJsonModule": true
   },
-  "include": ["extensions/**/*.ts", "src/**/*.ts"]
+  "include": ["extensions/**/*.ts", "src/**/*.ts", "bench/**/*.ts"]
 }
