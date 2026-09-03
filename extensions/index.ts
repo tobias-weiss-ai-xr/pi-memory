@@ -207,10 +207,11 @@ export default function (pi: ExtensionAPI) {
       category: Type.String({ description: "insight, pattern, decision, warning, or todo" }),
       tags: Type.Optional(Type.String({ description: "Comma-separated tags for search (e.g., 'docker,ufw,networking')" })),
       importance: Type.Optional(Type.Number({ description: "Importance 1-5 (default 3). Use 4-5 for critical learnings." })),
+      due: Type.Optional(Type.String({ description: "ISO 8601 datetime when this becomes actionable (prospective memory — surfaces automatically in 'Due now' at session start, e.g. '2026-03-20', '2026-03-20T09:00Z')" })),
     }),
     async execute(
       _id: string,
-      params: { topic: string; content: string; category: string; tags?: string; importance?: number },
+      params: { topic: string; content: string; category: string; tags?: string; importance?: number; due?: string },
       _sig: AbortSignal | undefined,
       _up: AgentToolUpdateCallback<any> | undefined,
       ctx: ExtensionContext,
@@ -239,6 +240,7 @@ export default function (pi: ExtensionAPI) {
         content: params.content,
         tags,
         importance,
+        due: params.due,
         cwd: ctx.cwd,
       });
 

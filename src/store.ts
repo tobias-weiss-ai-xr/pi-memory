@@ -37,6 +37,7 @@ export interface MemoryEntry {
   superseded_at?: string;      // ISO 8601 when superseded
   valid_from?: string;         // ISO 8601: claim valid from (defaults to timestamp)
   valid_until?: string;        // ISO 8601: claim lapses (explicit expiry, e.g. migrations)
+  due?: string;                // ISO 8601: prospective memory — when this becomes actionable
   tier?: string;               // memory tier: session, episodic, long-term
   tier_timestamp?: string;     // when promoted to current tier
   access_count?: number;       // number of times accessed
@@ -417,6 +418,8 @@ export function storeMemory(
     importance,
     tags: entry.tags || [],
     ...(suspicionReasons.length > 0 ? { suspicious: true, suspicionReasons } : {}),
+    // Prospective memory: due normalized to ISO 8601, dropped if unparseable
+    due: normalizeDue((entry as { due?: string }).due),
   };
   store.entries.push(newEntry);
   auditEvent("store", newEntry, suspicionReasons.length > 0 ? { suspicionReasons } : undefined);
@@ -1049,6 +1052,34 @@ export interface SupersedeResult {
 }
 
 /**
+ * Normalize a prospective-memory due date: returns ISO 8601 when parseable,
+ * undefined otherwise (defensive — unparseable dates would sort NaN).
+ */
+function normalizeDue(due?: string): string | undefined {
+  if (!due) return undefined;
+  const t = new Date(due).getTime();
+  return Number.isFinite(t) ? new Date(due).toISOString() : undefined;
+}
+
+/**
+ * Prospective memory: entries whose due date has arrived (PMMC / PM-Bench
+ * lineage — intentions must resurface at the right TIME, not only when the
+ * agent happens to search). Active entries only, oldest due first.
+ *
+ * @param project - optional project filter
+ * @param limit   - max results (default 10)
+ */
+export function getDueMemories(project?: string, limit = 10): MemoryEntry[] {
+  const store = load();
+  const now = Date.now();
+  return store.entries
+    .filter(e => e.due && new Date(e.due).getTime() <= now && isActive(e))
+    .filter(e => !project || e.project === project.toLowerCase())
+    .sort((a, b) => new Date(a.due!).getTime() - new Date(b.due!).getTime())
+    .slice(0, limit);
+}
+
+/**
  * Supersede an entry (TEPA / "Temporal Validity in Retrieval Memory" pattern):
  * create a NEW entry carrying the corrected claim and mark the old one as
  * replaced. The stale fact stops surfacing in search/context immediately,
@@ -1063,7 +1094,7 @@ export interface SupersedeResult {
  */
 export function supersedeMemory(
   oldId: string,
-  replacement: Partial<Pick<MemoryEntry, "category" | "topic" | "content" | "tags" | "importance" | "valid_until">> & { project?: string; cwd?: string }
+  replacement: Partial<Pick<MemoryEntry, "category" | "topic" | "content" | "tags" | "importance" | "valid_until" | "due">> & { project?: string; cwd?: string }
 ): SupersedeResult | null {
   const store = load();
   const old = store.entries.find(e => e.id === oldId);
@@ -1084,6 +1115,7 @@ export function supersedeMemory(
     tags: replacement.tags ?? old.tags,
     importance: replacement.importance ?? old.importance,
     ...(replacement.valid_until ? { valid_until: replacement.valid_until } : {}),
+    due: normalizeDue(replacement.due),
     supersedes: old.id,
     ...(suspicionReasons.length > 0 ? { suspicious: true, suspicionReasons } : {}),
   };
@@ -1239,9 +1271,33 @@ export function writeContextPrompt(project: string): string | null {
     "",
   ];
 
+  // Prospective memory: due intentions surface FIRST (PMMC — an intention
+  // must resurface at the right time, not only when searched). Section is
+  // added only when items are actually due, so the prompt skeleton (pinned
+  // by golden tests) is unchanged otherwise. Due entries are excluded from
+  // the category listing below to avoid double display.
+  const dueItems = getDueMemories(project, 5);
+  const dueIds = new Set(dueItems.map(m => m.id));
+  if (dueItems.length > 0) {
+    lines.push("### ⏰ Due now");
+    lines.push("");
+    lines.push("These intentions came due — handle them this session:");
+    lines.push("");
+    for (const m of dueItems) {
+      const days = Math.floor((Date.now() - new Date(m.due!).getTime()) / 86400000);
+      const when = days <= 0 ? "due today" : `${days}d overdue`;
+      lines.push(`- **${m.topic}** (${when})`);
+      lines.push(`> ${m.content.replace(/\n/g, "\n> ")}`);
+      lines.push("");
+    }
+    lines.push("---");
+    lines.push("");
+  }
+
   // Group by category for better readability
   const grouped: Record<string, MemoryEntry[]> = {};
   for (const m of memories) {
+    if (dueIds.has(m.id)) continue; // already listed under Due now
     const cat = m.category;
     if (!grouped[cat]) grouped[cat] = [];
     grouped[cat].push(m);
