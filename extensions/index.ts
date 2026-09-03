@@ -39,6 +39,7 @@ import {
   detectProject,
   type MemoryCategory,
 } from "../src/store.js";
+import { compactStore } from "../src/maintenance.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -125,6 +126,22 @@ export default function (pi: ExtensionAPI) {
     const pruned = pruneOldMemories(ttlDays, 3);
     if (pruned > 0 && ctx.hasUI) {
       ctx.ui.notify(`\u{1F9E0} Pruned ${pruned} old low-importance memories (TTL: ${ttlDays}d)`, "info");
+    }
+
+    // Rate-distortion compaction (FadeMem/SCM): only acts when the store
+    // exceeds its byte budget (default 10 MB). Disable with PI_MEMORY_COMPACTION=off.
+    if (process.env.PI_MEMORY_COMPACTION !== "off") {
+      try {
+        const compaction = compactStore();
+        if (!compaction.skipped && ctx.hasUI) {
+          ctx.ui.notify(
+            `\u{1F9E0} Compacted memory: ${compaction.summarized} summarized, ${compaction.deleted} deleted (budget ${Math.round(compaction.budgetBytes / 1024)} KB)`,
+            "info",
+          );
+        }
+      } catch (err) {
+        console.error("[pi-memory] compaction failed:", err);
+      }
     }
 
     // Flush pending writes to disk before session exits

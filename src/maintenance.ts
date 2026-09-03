@@ -1,0 +1,121 @@
+/**
+ * pi-memory: maintenance wiring — connects the store with the
+ * rate-distortion forgetting engine (src/forgetting.ts, research basis:
+ * FadeMem 2026, SCM 2025).
+ *
+ * Lives in its own module to avoid a store ↔ forgetting import cycle.
+ *
+ * Safety model:
+ *  - No-op unless the store exceeds its byte budget (default 10 MB,
+ *    PI_MEMORY_BUDGET_BYTES).
+ *  - Never deletes unless PI_MEMORY_COMPACTION_DELETE=1 — default mode only
+ *    summarizes oversized low-value entries.
+ *  - Always writes a full backup to backups/pre-compact-<ts>.json first.
+ *  - Audits the outcome to memory-audit.jsonl.
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
+  compactStoreEntries,
+  getAuditPath,
+  getBackupDir,
+  getAccessCount,
+  getLastAccessed,
+  recordAccess,
+  auditEventExternal,
+  type MemoryEntry,
+} from "./store";
+import { RateDistortionForgetter, type AccessTracker } from "./forgetting";
+
+/** AccessTracker adapter over the store's live access maps */
+const tracker: AccessTracker = {
+  getCount: (id) => getAccessCount(id),
+  getLastAccessed: (id) => getLastAccessed(id),
+  recordAccess: (id) => recordAccess(id),
+};
+
+function budgetFromEnv(): number {
+  const env = process.env.PI_MEMORY_BUDGET_BYTES;
+  if (env) {
+    const n = parseInt(env, 10);
+    if (!isNaN(n) && n >= 1024) return n;
+  }
+  return 10 * 1024 * 1024; // 10 MB
+}
+
+export interface CompactionResult {
+  /** true when the store was within budget — nothing was touched */
+  skipped: boolean;
+  storeBytes: number;
+  budgetBytes: number;
+  kept: number;
+  summarized: number;
+  deleted: number;
+  backupPath?: string;
+}
+
+/**
+ * Compact the store if it exceeds its byte budget.
+ * Greedy value/size retention: importance × access × recency (rate-distortion).
+ */
+export function compactStore(opts?: { budgetBytes?: number; force?: boolean }): CompactionResult {
+  const budget = opts?.budgetBytes ?? budgetFromEnv();
+  // Consistent read of the live entries (single array; replaces wholesale below)
+  const snapshot = compactStoreEntries();
+  const storeBytes = Buffer.byteLength(JSON.stringify(snapshot), "utf-8");
+
+  const withinBudget = storeBytes <= budget;
+  if (withinBudget && !opts?.force) {
+    return { skipped: true, storeBytes, budgetBytes: budget, kept: snapshot.length, summarized: 0, deleted: 0 };
+  }
+
+  const allowDelete = process.env.PI_MEMORY_COMPACTION_DELETE === "1";
+
+  // Safety subclass: unless deletes are explicitly enabled, demote
+  // "delete" decisions to summarize (content is never lost, only compressed)
+  const forgetter = new RateDistortionForgetter({ budgetBytes: budget, summarizeOnForget: true }, tracker);
+  const decide = forgetter.decide.bind(forgetter);
+  if (!allowDelete) {
+    (forgetter as any).decide = (entry: any) => {
+      const d = decide(entry);
+      return d === "delete" ? "summarize" : d;
+    };
+  }
+
+  // Full backup before any destructive/transformative step
+  const backupDir = getBackupDir();
+  fs.mkdirSync(backupDir, { recursive: true });
+  const backupPath = path.join(backupDir, `pre-compact-${Date.now()}.json`);
+  fs.writeFileSync(backupPath, JSON.stringify(snapshot, null, 2), "utf-8");
+
+  const { kept, deleted, summarized } = forgetter.compact(snapshot);
+  const summarizedById = new Map<string, MemoryEntry>();
+  for (const e of summarized) summarizedById.set(e.id, e);
+
+  // Apply: replace summarized contents, drop deleted entries
+  compactStoreEntries(kept.map(k => {
+    const s = summarizedById.get(k.id);
+    return s ?? k;
+  }));
+
+  const result: CompactionResult = {
+    skipped: false,
+    storeBytes: Buffer.byteLength(JSON.stringify({ entries: kept }), "utf-8"),
+    budgetBytes: budget,
+    kept: kept.length,
+    summarized: summarized.length,
+    deleted: allowDelete ? deleted.length : 0,
+    backupPath,
+  };
+  auditEventExternal("compact", { topic: `${result.kept} entries kept`, project: "*" }, {
+    summarized: result.summarized,
+    deleted: result.deleted,
+    storeBytes: result.storeBytes,
+    budgetBytes: budget,
+    backupPath,
+  });
+  // Touch the audit path so linters/tests can assert on it via the public API
+  void getAuditPath();
+  return result;
+}
