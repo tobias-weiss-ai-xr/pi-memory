@@ -13,7 +13,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 
 const TEST_DIR = path.join(os.tmpdir(), `pi-memory-hardening-${process.pid}-${Date.now()}`);
 process.env.PI_MEMORY_STORE_DIR = TEST_DIR;
@@ -36,6 +36,7 @@ const {
   getBackupDir,
   getDueMemories,
   writeContextPrompt,
+  estimateEntryTokens,
   suggestedImportance,
   relevanceScore,
   formatMemory,
@@ -330,6 +331,73 @@ describe("prospective memory", () => {
     expect(p2).toContain("due today");
     const todoIdx = p2.indexOf("### 📋 Todos");
     expect(dueIdx).toBeLessThan(todoIdx === -1 ? p2.length : todoIdx); // due section comes first
+  });
+});
+
+// ── P2.4: rank-bounded session caps + token-budget knapsack ─────────────
+
+describe("rank-bounded context fill", () => {
+  const KNOBS = ["PI_MEMORY_CONTEXT_SESSION_CAP", "PI_MEMORY_CONTEXT_TOKEN_BUDGET"];
+
+  beforeEach(() => {
+    for (const k of KNOBS) delete process.env[k];
+  });
+
+  afterEach(() => {
+    for (const k of KNOBS) delete process.env[k];
+    delete process.env.PI_SESSION_ID;
+  });
+
+  it("one session cannot exceed the cap; other sessions backfill the slots", () => {
+    process.env.PI_MEMORY_CONTEXT_SESSION_CAP = "3";
+    process.env.PI_SESSION_ID = "sess-flood";
+    for (let i = 0; i < 6; i++) {
+      storeMemory({ category: "insight", topic: `FLOOD-${i}`, content: "flood", project: "capproj", importance: 4 });
+    }
+    process.env.PI_SESSION_ID = "sess-b";
+    storeMemory({ category: "insight", topic: "OTHER-B", content: "b", project: "capproj", importance: 4 });
+    process.env.PI_SESSION_ID = "sess-c";
+    storeMemory({ category: "insight", topic: "OTHER-C", content: "c", project: "capproj", importance: 4 });
+
+    const ctx = getContextMemories("capproj", 8);
+    const flood = ctx.filter(m => m.sessionId === "sess-flood").length;
+    expect(flood).toBeLessThanOrEqual(3);
+    expect(ctx.some(m => m.sessionId === "sess-b")).toBe(true);
+    expect(ctx.some(m => m.sessionId === "sess-c")).toBe(true);
+  });
+
+  it("cap 0 disables the bound", () => {
+    process.env.PI_MEMORY_CONTEXT_SESSION_CAP = "0";
+    process.env.PI_SESSION_ID = "sess-flood";
+    for (let i = 0; i < 5; i++) {
+      storeMemory({ category: "insight", topic: `UNBOUND-${i}`, content: "x", project: "capfree", importance: 4 });
+    }
+    const ctx = getContextMemories("capfree", 8);
+    expect(ctx.length).toBe(5);
+  });
+
+  it("token budget: over-budget entries dropped in rank order, rank #1 unconditional", () => {
+    process.env.PI_MEMORY_CONTEXT_TOKEN_BUDGET = "300";
+    process.env.PI_SESSION_ID = "sess-k";
+    storeMemory({ category: "insight", topic: "KB-TOP", content: "small top", project: "kbproj", importance: 5 });
+    storeMemory({ category: "insight", topic: "KB-HUGE", content: "x".repeat(8000), project: "kbproj", importance: 4 });
+    storeMemory({ category: "insight", topic: "KB-SMALL", content: "small filler", project: "kbproj", importance: 4 });
+
+    const ctx = getContextMemories("kbproj", 8);
+    expect(ctx.some(m => m.topic === "KB-TOP")).toBe(true);      // rank #1 always kept
+    expect(ctx.some(m => m.topic === "KB-HUGE")).toBe(false);    // over budget → dropped
+    expect(ctx.some(m => m.topic === "KB-SMALL")).toBe(true);    // fits → kept
+    const total = ctx.reduce((a, m) => a + estimateEntryTokens(m), 0);
+    expect(total).toBeLessThanOrEqual(300);
+  });
+
+  it("sessionless entries are exempt from the session cap", () => {
+    process.env.PI_MEMORY_CONTEXT_SESSION_CAP = "2"; // no PI_SESSION_ID → legacy writes
+    for (let i = 0; i < 4; i++) {
+      storeMemory({ category: "insight", topic: `LEGACY-${i}`, content: "x", project: "legacy", importance: 4 });
+    }
+    const ctx = getContextMemories("legacy", 8);
+    expect(ctx.length).toBe(4);
   });
 });
 

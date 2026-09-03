@@ -747,6 +747,18 @@ export function getContextMemories(project: string, limit = 8): MemoryEntry[] {
   const store = load();
   const seenTopics = new Set<string>();
 
+  // Rank-bounded per-session accounting, SHARED across all fill phases:
+  // a session taking project slots cannot top up via cross-project slots.
+  const cap = getSessionContextCap();
+  const sessionCount = new Map<string, number>();
+  const underCap = (e: MemoryEntry): boolean => {
+    if (cap <= 0 || !e.sessionId) return true; // sessionless writes exempt
+    const n = sessionCount.get(e.sessionId) || 0;
+    if (n >= cap) return false;
+    sessionCount.set(e.sessionId, n + 1);
+    return true;
+  };
+
   // Project memories: all high-importance (>=3) + recent medium-importance (>=2).
   // Suspicious (poisoning-flagged) and superseded/expired entries are never auto-served.
   const projectMemories = store.entries
@@ -757,7 +769,8 @@ export function getContextMemories(project: string, limit = 8): MemoryEntry[] {
       isActive(e) &&
       !seenTopics.has(e.topic)
     )
-    .sort((a, b) => relevanceScore(b) - relevanceScore(a));
+    .sort((a, b) => relevanceScore(b) - relevanceScore(a))
+    .filter(underCap);
 
   // Add cross-project warnings and decisions with importance >= 4
   const crossProject = store.entries
@@ -769,7 +782,8 @@ export function getContextMemories(project: string, limit = 8): MemoryEntry[] {
       isActive(e) &&
       !seenTopics.has(e.topic)
     )
-    .sort((a, b) => relevanceScore(b) - relevanceScore(a));
+    .sort((a, b) => relevanceScore(b) - relevanceScore(a))
+    .filter(underCap);
 
   // Interleave: take top project memories, then fill gaps with cross-project
   const result: MemoryEntry[] = [];
@@ -811,10 +825,31 @@ export function getContextMemories(project: string, limit = 8): MemoryEntry[] {
     }
   }
 
-  // Served memories count as accessed (recency-of-use)
-  for (const m of result) recordAccess(m.id);
+  // Served memories count as accessed (recency-of-use). Entries dropped by
+  // the budget pass below were never served — no access recorded for them.
+  // (Access is recorded AFTER budget filtering.)
+  const filled = result;
 
-  return result;
+  // Token-budget knapsack (first-fit in rank order): keep top-ranked entries
+  // that fit; rank #1 is unconditional so the fill is never empty when
+  // candidates exist. Over-budget entries are dropped, NOT deleted.
+  const budget = getContextTokenBudget();
+  if (budget > 0 && filled.length > 1) {
+    const kept: MemoryEntry[] = [filled[0]];
+    let used = estimateEntryTokens(filled[0]);
+    for (let i = 1; i < filled.length; i++) {
+      const t = estimateEntryTokens(filled[i]);
+      if (used + t <= budget) {
+        kept.push(filled[i]);
+        used += t;
+      }
+    }
+    for (const m of kept) recordAccess(m.id);
+    return kept;
+  }
+
+  for (const m of filled) recordAccess(m.id);
+  return filled;
 }
 
 /**
@@ -1188,6 +1223,49 @@ export function getMaxContextMemories(): number {
     if (!isNaN(n) && n >= 1 && n <= 20) return n;
   }
   return 8;
+}
+
+/**
+ * Rank-bounded fill cap (Rank-Bounded Agent Memory): no single writing
+ * SESSION may occupy more than this many auto-context slots — by-design
+ * defense against one chatty (or poisoned) session crowding out all others.
+ *
+ * Fill-time bound only: nothing is deleted from the store and search stays
+ * unbounded. Entries WITHOUT a sessionId (operator-controlled writes:
+ * imports, migrations, scripts) are exempt.
+ *
+ * Env: PI_MEMORY_CONTEXT_SESSION_CAP (default 3, 0 disables).
+ */
+export function getSessionContextCap(): number {
+  const env = process.env.PI_MEMORY_CONTEXT_SESSION_CAP;
+  if (env === undefined || env === "") return 3;
+  const n = Number.parseInt(env, 10);
+  return Number.isFinite(n) ? Math.max(0, n) : 3;
+}
+
+/**
+ * Token budget for the auto-context fill (LeanMem / "Total Recall at What
+ * Cost?"): the fill walks entries in rank order and keeps each entry that
+ * still fits the budget — a first-fit knapsack that preserves ranking
+ * semantics while bounding worst-case prompt size. The top-ranked entry is
+ * always kept (fill never returns empty when candidates exist).
+ *
+ * Env: PI_MEMORY_CONTEXT_TOKEN_BUDGET (default 2400 tokens, 0 disables).
+ * The 'Due now' prospective section is intentionally outside this budget.
+ */
+export function getContextTokenBudget(): number {
+  const env = process.env.PI_MEMORY_CONTEXT_TOKEN_BUDGET;
+  if (env === undefined || env === "") return 2400;
+  const n = Number.parseInt(env, 10);
+  return Number.isFinite(n) ? Math.max(0, n) : 2400;
+}
+
+/**
+ * Rough token estimate for an entry as rendered in the context prompt
+ * (~4 chars/token: topic line + stars/date + blockquoted content).
+ */
+export function estimateEntryTokens(e: MemoryEntry): number {
+  return Math.ceil((e.topic.length + e.content.length + 48) / 4);
 }
 
 /**
