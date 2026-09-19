@@ -462,6 +462,39 @@ describe("getStats", () => {
 describe("flush and persistence", () => {
   beforeEach(resetStore);
 
+  it("flush merges disk-only entries instead of clobbering (stale writer)", () => {
+    // Session A stores one memory, then goes idle (cache holds 1 entry).
+    storeMemory({ category: "insight", topic: "A's memory", content: "from session A", tags: ["a"], importance: 3 });
+    flush();
+    invalidateCache();
+
+    // Meanwhile an import adds an entry directly to the store file.
+    const disk = JSON.parse(fs.readFileSync(getStorePath(), "utf-8"));
+    disk.entries.push({
+      id: "imported-1", timestamp: new Date().toISOString(), project: "p",
+      category: "decision", topic: "Imported memory", content: "from import",
+      tags: [], importance: 4,
+    });
+    fs.writeFileSync(getStorePath(), JSON.stringify(disk));
+
+    // Session A wakes up, stores again, flushes its now-stale cache —
+    // the imported entry must survive.
+    storeMemory({ category: "warning", topic: "A's second", content: "still session A", tags: ["a"], importance: 4 });
+    flush();
+    const after = JSON.parse(fs.readFileSync(getStorePath(), "utf-8"));
+    const topics = after.entries.map((e: { topic: string }) => e.topic);
+    expect(topics).toContain("Imported memory");
+    expect(topics).toContain("A's memory");
+    expect(topics).toContain("A's second");
+  });
+
+  it("flush leaves no temp file behind (atomic rename)", () => {
+    storeMemory({ category: "insight", topic: "atomic", content: "x", tags: [], importance: 3 });
+    flush();
+    expect(fs.existsSync(getStorePath() + ".tmp")).toBe(false);
+    expect(() => JSON.parse(fs.readFileSync(getStorePath(), "utf-8"))).not.toThrow();
+  });
+
   it("persists current state to disk and survives a cache reset", () => {
     storeMemory({ category: "insight", topic: "Persist me", content: "x", tags: [], importance: 2 });
     expect(() => flush()).not.toThrow();

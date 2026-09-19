@@ -197,6 +197,17 @@ function markDirty(store: MemoryStore): void {
 }
 
 /**
+ * Atomic store write: temp file + rename. A crash mid-write can truncate a
+ * direct writeFileSync (this once zeroed the whole store); rename is atomic
+ * on POSIX, so the store file is always either the old or the new complete JSON.
+ */
+function writeStoreFile(data: string): void {
+  const tmp = STORE_FILE + ".tmp";
+  fs.writeFileSync(tmp, data, "utf-8");
+  fs.renameSync(tmp, STORE_FILE);
+}
+
+/**
  * Force-flush pending writes to disk immediately.
  */
 export function flush(): void {
@@ -206,7 +217,20 @@ export function flush(): void {
   }
   if (isDirty && cachedStore) {
     ensureDir();
-    fs.writeFileSync(STORE_FILE, JSON.stringify(cachedStore, null, 2), "utf-8");
+    // Merge disk-only entries before writing: another pi session or an import
+    // may have added memories since our cache was loaded. Cache wins conflicts.
+    // ponytail: resurrects entries deleted concurrently in another session —
+    // acceptable at homelab scale; upgrade to mtime-check + newer-wins merge if it bites.
+    try {
+      const disk = JSON.parse(fs.readFileSync(STORE_FILE, "utf-8")) as MemoryStore;
+      if (disk && Array.isArray(disk.entries)) {
+        const known = new Set(cachedStore.entries.map(e => e.id));
+        for (const e of disk.entries) {
+          if (!known.has(e.id)) cachedStore.entries.push(e);
+        }
+      }
+    } catch { /* disk unreadable/missing — write cache as-is */ }
+    writeStoreFile(JSON.stringify(cachedStore, null, 2));
     isDirty = false;
   }
 }
@@ -226,7 +250,7 @@ export function invalidateCache(): void {
  */
 function saveSync(store: MemoryStore): void {
   ensureDir();
-  fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2), "utf-8");
+  writeStoreFile(JSON.stringify(store, null, 2));
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
