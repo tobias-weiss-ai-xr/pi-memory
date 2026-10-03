@@ -68,14 +68,12 @@ let cachedStore: MemoryStore | null = null;
 let saveTimeout: ReturnType<typeof setTimeout> | null = null;
 let isDirty = false;
 
-// External-change detection: mtime of STORE_FILE as this process last saw
-// (or wrote) it. A different mtime at flush time means an external writer
-// (curation script, purge, import, another session) changed the store — the
-// disk copy is then authoritative for everything we did not touch.
-let lastKnownMtimeMs: number | null = null;
-// Entry ids created/edited by THIS process since load, replayed on top of an
-// externally-changed disk store. localDeletes: ids we removed that must stay
-// removed even when the disk copy (older or racing) still has them.
+// External-change handling ALWAYS rebases from the on-disk copy at flush time:
+// mtime comparison is unreliable on filesystems with coarse timestamp
+// granularity (two writes inside one clock tick share an mtime, so a changed
+// store goes undetected and purged entries resurrect). Disk is authoritative
+// for everything this process did not touch; localEdits / localDeletes replay
+// our own in-session mutations on top.
 const localEdits = new Set<string>();
 const localDeletes = new Set<string>();
 
@@ -170,21 +168,12 @@ function scheduleAccessPersist(): void {
  * Load the store from disk (once, then cached in memory).
  * Subsequent calls return the cached version instantly.
  */
-function statMtimeMs(): number | null {
-  try {
-    return fs.statSync(STORE_FILE).mtimeMs;
-  } catch {
-    return null;
-  }
-}
-
 function load(): MemoryStore {
   if (cachedStore) return cachedStore;
   ensureDir();
   try {
     const raw = fs.readFileSync(STORE_FILE, "utf-8");
     cachedStore = JSON.parse(raw) as MemoryStore;
-    lastKnownMtimeMs = statMtimeMs();
     return cachedStore;
   } catch (err) {
     // If file exists but is corrupted, back it up before resetting
@@ -232,7 +221,6 @@ function writeStoreFile(data: string): void {
   const tmp = STORE_FILE + ".tmp";
   fs.writeFileSync(tmp, data, "utf-8");
   fs.renameSync(tmp, STORE_FILE);
-  lastKnownMtimeMs = statMtimeMs();
 }
 
 /**
@@ -245,15 +233,12 @@ export function flush(): void {
   }
   if (isDirty && cachedStore) {
     ensureDir();
-    const mtime = statMtimeMs();
-    const externalChange = mtime !== null && lastKnownMtimeMs !== null && mtime !== lastKnownMtimeMs;
-    if (externalChange) {
-      // An external writer (curation, purge, import, another session) changed
-      // the store since we last saw it. The disk copy is authoritative for
-      // everything we did not touch: rebuild from disk, then replay our local
-      // edits and keep our deletions. This respects external purges instead
-      // of resurrecting their victims.
-      try {
+    // ALWAYS rebase from the on-disk copy: it is authoritative for everything
+    // this process did not touch (external curation, purge, import, another
+    // session). Replay our in-session edits and deletions on top so they are
+    // not lost and so external purges are respected. An mtime fast-path is a
+    // trap on coarse-granularity filesystems, so we read the file each flush.
+    try {
         const disk = JSON.parse(fs.readFileSync(STORE_FILE, "utf-8")) as MemoryStore;
         if (disk && Array.isArray(disk.entries)) {
           const byId = new Map<string, MemoryEntry>();
@@ -267,9 +252,6 @@ export function flush(): void {
           cachedStore.entries = [...byId.values()];
         }
       } catch { /* disk unreadable/missing — write cache as-is */ }
-    }
-    // No external change: disk is exactly our last write (mtime proves nobody
-    // else touched it), so overwriting with the cache cannot lose anything.
     writeStoreFile(JSON.stringify(cachedStore, null, 2));
     localEdits.clear();
     localDeletes.clear();
@@ -287,7 +269,6 @@ export function invalidateCache(): void {
   isDirty = false;
   localEdits.clear();
   localDeletes.clear();
-  lastKnownMtimeMs = null;
 }
 
 /**
