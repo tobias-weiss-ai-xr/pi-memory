@@ -618,3 +618,109 @@ describe("performance smoke", () => {
     expect(avgMs).toBeLessThan(50);
   });
 });
+
+// ─── Pinned memories (Letta-style core blocks) ──────────────────────────────
+
+describe("pinned memories", () => {
+  beforeEach(resetStore);
+
+  it("pinned entry is injected into unrelated projects first", () => {
+    storeMemory({ category: "decision", topic: "Never force-push", content: "Force-pushing main is forbidden", tags: ["git"], importance: 4, project: "alpha" });
+    const id = searchMemories("Never force-push", 1)[0].id;
+    updateMemory(id, { pinned: true });
+    const ctx = getContextMemories("totally-other-project", 8);
+    expect(ctx[0]?.pinned).toBe(true);
+    expect(ctx[0]?.topic).toBe("Never force-push");
+  });
+
+  it("pinned entries count toward the context limit and win slots", () => {
+    storeMemory({ category: "decision", topic: "Pinned A", content: "a", tags: [], importance: 3, project: "alpha" });
+    storeMemory({ category: "insight", topic: "Filler", content: "f", tags: [], importance: 5, project: "beta" });
+    updateMemory(searchMemories("Pinned A", 1)[0].id, { pinned: true });
+    const ctx = getContextMemories("beta", 1);
+    expect(ctx.length).toBe(1);
+    expect(ctx[0].topic).toBe("Pinned A");
+  });
+
+  it("pin cap: at most getMaxPinned() pinned entries are served", () => {
+    for (let i = 0; i < 12; i++) {
+      storeMemory({ category: "insight", topic: `Pin ${i}`, content: `c${i}`, tags: [], importance: 3, project: "p" });
+    }
+    for (let i = 0; i < 12; i++) {
+      updateMemory(searchMemories(`Pin ${i}`, 1)[0].id, { pinned: true });
+    }
+    const ctx = getContextMemories("other", 20);
+    expect(ctx.filter(e => e.pinned).length).toBe(store.getMaxPinned());
+  });
+
+  it("superseded pinned entry no longer surfaces", () => {
+    storeMemory({ category: "decision", topic: "Old claim", content: "wrong", tags: [], importance: 4, project: "a" });
+    const id = searchMemories("Old claim", 1)[0].id;
+    updateMemory(id, { pinned: true });
+    expect(store.supersedeMemory(id, { content: "corrected" })).not.toBeNull();
+    const ctx = getContextMemories("b", 8);
+    expect(ctx.some(e => e.id === id)).toBe(false);
+  });
+});
+
+// ─── Per-project quota (write-time flood guard) ─────────────────────────────
+
+describe("per-project quota", () => {
+  beforeEach(resetStore);
+
+  function seedProject(project: string, n: number) {
+    const entries = Array.from({ length: n }, (_, i) => ({
+      id: `${project}-seed-${i}`,
+      category: "session" as const,
+      timestamp: new Date().toISOString(),
+      project,
+      topic: `Seed ${i}`,
+      content: `seed content ${i}`,
+      tags: [],
+      importance: 2,
+    }));
+    importMemories(JSON.stringify({ entries }), true);
+  }
+
+  it("rejects low-importance stores once the project is over cap", () => {
+    const cap = store.getMaxPerProject();
+    seedProject("flood", cap);
+    const res = storeMemory({ category: "insight", topic: "Over cap low", content: "x", tags: [], importance: 3, project: "flood" });
+    expect(res.rejected).toBeDefined();
+    expect(getStats().total).toBe(cap);
+  });
+
+  it("accepts importance >= 4 over cap", () => {
+    const cap = store.getMaxPerProject();
+    seedProject("flood", cap);
+    const res = storeMemory({ category: "warning", topic: "Over cap critical", content: "x", tags: [], importance: 4, project: "flood" });
+    expect(res.rejected).toBeUndefined();
+    expect(getStats().total).toBe(cap + 1);
+  });
+
+  it("merging an existing topic is allowed over cap (no new entry)", () => {
+    const cap = store.getMaxPerProject();
+    seedProject("flood", cap);
+    const res = storeMemory({ category: "session", topic: "Seed 1", content: "much longer replacement content that should win the merge", tags: [], importance: 5, project: "flood" });
+    expect(res.updated).toBe(true);
+    expect(getStats().total).toBe(cap);
+  });
+
+  it("quota does not affect other projects", () => {
+    const cap = store.getMaxPerProject();
+    seedProject("flood", cap);
+    const res = storeMemory({ category: "insight", topic: "Other project fine", content: "x", tags: [], importance: 2, project: "quiet" });
+    expect(res.rejected).toBeUndefined();
+  });
+
+  it("env override PI_MEMORY_MAX_PER_PROJECT", () => {
+    process.env.PI_MEMORY_MAX_PER_PROJECT = "2";
+    try {
+      seedProject("tiny", 2);
+      const res = storeMemory({ category: "insight", topic: "Third", content: "x", tags: [], importance: 2, project: "tiny" });
+      expect(res.rejected).toBeDefined();
+    } finally {
+      delete process.env.PI_MEMORY_MAX_PER_PROJECT;
+    }
+  });
+});

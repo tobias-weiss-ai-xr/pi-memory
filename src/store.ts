@@ -42,6 +42,7 @@ export interface MemoryEntry {
   tier_timestamp?: string;     // when promoted to current tier
   access_count?: number;       // number of times accessed
   last_accessed?: string;      // ISO 8601 timestamp
+  pinned?: boolean;            // always injected into context (standing instruction)
 }
 
 export interface MemoryStore {
@@ -320,6 +321,8 @@ export interface StoreResult {
   updated: boolean;
   /** Similar existing memories (to prevent accidental duplicates) */
   similar?: MemoryEntry[];
+  /** Set when the store refused the write (e.g. project over quota) */
+  rejected?: string;
 }
 
 /**
@@ -424,6 +427,26 @@ export function storeMemory(
     auditEvent("merge", store.entries[existing], { sessionId });
     markDirty(store);
     return { entry: store.entries[existing], updated: true };
+  }
+
+  // Write-time flood guard: projects past their active-entry cap only accept
+  // importance >= 4 stores (merges above are exempt — they add no entry).
+  const activeInProject = store.entries.filter(
+    e => e.project === project && !e.superseded_by,
+  ).length;
+  if (activeInProject >= getMaxPerProject() && importance < 4) {
+    const reason = `project "${project}" is over its memory cap (${activeInProject} active, max ${getMaxPerProject()}); only importance >= 4 is accepted. Prune/supersede old entries or raise PI_MEMORY_MAX_PER_PROJECT.`;
+    auditEvent("reject", { topic: entry.topic, project, category: entry.category }, { reason: "project-quota", activeInProject, sessionId });
+    const attempted: MemoryEntry = {
+      id: generateId(),
+      timestamp: now,
+      ...entry,
+      project,
+      sessionId,
+      importance,
+      tags: entry.tags || [],
+    };
+    return { entry: attempted, updated: false, rejected: reason };
   }
 
   // Security: flag content matching injection/poisoning heuristics.
@@ -783,6 +806,16 @@ export function getContextMemories(project: string, limit = 8): MemoryEntry[] {
     return true;
   };
 
+  // Pinned memories (Letta-style core blocks): standing instructions injected
+  // into EVERY session regardless of project or relevance ranking. Capped via
+  // getMaxPinned() so pinning stays scarce; suspicious/superseded/expired
+  // entries are never served, pinned or not.
+  const pinned = store.entries
+    .filter(e => e.pinned && !e.suspicious && isActive(e))
+    .sort((a, b) => relevanceScore(b) - relevanceScore(a))
+    .slice(0, getMaxPinned());
+  for (const p of pinned) seenTopics.add(p.topic);
+
   // Project memories: all high-importance (>=3) + recent medium-importance (>=2).
   // Suspicious (poisoning-flagged) and superseded/expired entries are never auto-served.
   const projectMemories = store.entries
@@ -810,9 +843,10 @@ export function getContextMemories(project: string, limit = 8): MemoryEntry[] {
     .filter(underCap);
 
   // Interleave: take top project memories, then fill gaps with cross-project
-  const result: MemoryEntry[] = [];
-  const projectLimit = Math.ceil(limit * 0.65);
-  const crossLimit = limit - projectLimit;
+  const result: MemoryEntry[] = [...pinned];
+  const remaining = Math.max(0, limit - pinned.length);
+  const projectLimit = Math.ceil(remaining * 0.65);
+  const crossLimit = remaining - projectLimit;
 
   for (const m of projectMemories) {
     if (result.length >= projectLimit) break;
@@ -951,7 +985,7 @@ export function formatMemory(m: MemoryEntry, score?: number): string {
   const stars = "★".repeat(m.importance) + "☆".repeat(5 - m.importance);
   const suspStr = m.suspicious ? " ⚠️suspicious" : "";
   const scoreStr = score !== undefined ? ` (${(score * 100).toFixed(0)}%)` : "";
-  return `[${date}] [${m.category}] ${stars}${scoreStr}${suspStr} ${m.project}: ${m.topic}${tagStr}\n  ${m.content.slice(0, 300)}`;
+  return `${m.pinned ? "📌 " : ""}[${date}] [${m.category}] ${stars}${scoreStr}${suspStr} ${m.project}: ${m.topic}${tagStr}\n  ${m.content.slice(0, 300)}`;
 }
 
 /**
@@ -1250,6 +1284,34 @@ export function getMaxContextMemories(): number {
 }
 
 /**
+ * Write-time per-project flood guard (mem0-inspired pollution control):
+ * max ACTIVE (non-superseded) entries per project. Once a project is over
+ * cap, only importance >= 4 stores are accepted; merges (updates of existing
+ * entries) are always exempt. Env: PI_MEMORY_MAX_PER_PROJECT (default 60).
+ */
+export function getMaxPerProject(): number {
+  const env = process.env.PI_MEMORY_MAX_PER_PROJECT;
+  if (env) {
+    const n = parseInt(env, 10);
+    if (!isNaN(n) && n >= 1) return n;
+  }
+  return 60;
+}
+
+/**
+ * Max pinned entries served into context (Letta-style core blocks).
+ * Env: PI_MEMORY_MAX_PINNED (default 8, clamped 1-20).
+ */
+export function getMaxPinned(): number {
+  const env = process.env.PI_MEMORY_MAX_PINNED;
+  if (env) {
+    const n = parseInt(env, 10);
+    if (!isNaN(n) && n >= 1 && n <= 20) return n;
+  }
+  return 8;
+}
+
+/**
  * Rank-bounded fill cap (Rank-Bounded Agent Memory): no single writing
  * SESSION may occupy more than this many auto-context slots — by-design
  * defense against one chatty (or poisoned) session crowding out all others.
@@ -1380,6 +1442,23 @@ export function writeContextPrompt(project: string): string | null {
   // the category listing below to avoid double display.
   const dueItems = getDueMemories(project, 5);
   const dueIds = new Set(dueItems.map(m => m.id));
+
+  // Pinned memories (standing instructions) render FIRST — before Due-now
+  // and category sections. Excluded from the category listing to avoid
+  // double display.
+  const pinnedItems = memories.filter(m => m.pinned);
+  const pinnedIds = new Set(pinnedItems.map(m => m.id));
+  if (pinnedItems.length > 0) {
+    lines.push("### 📌 Pinned — standing instructions");
+    lines.push("");
+    for (const m of pinnedItems) {
+      lines.push(`**${m.topic}**`);
+      lines.push(`> ${m.content.replace(/\n/g, "\n> ")}`);
+      lines.push("");
+    }
+    lines.push("---");
+    lines.push("");
+  }
   if (dueItems.length > 0) {
     lines.push("### ⏰ Due now");
     lines.push("");
@@ -1400,6 +1479,7 @@ export function writeContextPrompt(project: string): string | null {
   const grouped: Record<string, MemoryEntry[]> = {};
   for (const m of memories) {
     if (dueIds.has(m.id)) continue; // already listed under Due now
+    if (pinnedIds.has(m.id)) continue; // already listed under Pinned
     const cat = m.category;
     if (!grouped[cat]) grouped[cat] = [];
     grouped[cat].push(m);

@@ -56,6 +56,12 @@ Relevant memories from past sessions are automatically injected into the model's
 Search results are sorted by `(importance × 60%) + (recency × 40%)` — a critical warning from months ago outranks a trivial insight from yesterday. Multi-term queries match ALL terms and score by match ratio.
 
 ### 🔄 Smart Dedup
+
+### 🚧 Per-Project Quota (flood guard)
+Projects over their entry cap (default 60, `PI_MEMORY_MAX_PER_PROJECT`) only accept importance ≥ 4 stores — a benchmark or runaway session can no longer pollute the store. Merges into existing entries are always exempt; rejections are audited and reported, never silent.
+
+### 📌 Pinned Memories
+`memory_update(id, { pinned: true })` marks a memory as a standing instruction — injected into every session's context regardless of project or relevance score (Letta-style core blocks). Capped at 8 (`PI_MEMORY_MAX_PINNED`); suspicious/superseded entries can never pin themselves in.
 Same discovery across sessions? Stores merge: keeps the longer description, takes the maximum importance, combines all tags. No duplicate entries for the same lesson.
 
 ### 🧹 Auto-Prune

@@ -234,7 +234,7 @@ export default function (pi: ExtensionAPI) {
         ? params.tags.split(",").map(t => t.trim()).filter(Boolean)
         : [];
 
-      const { entry, updated, similar } = storeMemory({
+      const { entry, updated, similar, rejected } = storeMemory({
         category: cat,
         topic: params.topic,
         content: params.content,
@@ -243,6 +243,13 @@ export default function (pi: ExtensionAPI) {
         due: params.due,
         cwd: ctx.cwd,
       });
+
+      if (rejected) {
+        if (ctx.hasUI) {
+          ctx.ui.notify(`\u{1F6A7} Rejected by quota: ${params.topic}`, "info");
+        }
+        return textResult(`⚠️ Not stored: ${rejected}`);
+      }
 
       if (ctx.hasUI) {
         ctx.ui.notify(`\u{1F9E0} ${updated ? "Updated" : "Stored"}: ${params.topic}`, "info");
@@ -319,10 +326,11 @@ export default function (pi: ExtensionAPI) {
       importance: Type.Optional(Type.Number({ description: "New importance 1-5" })),
       tags: Type.Optional(Type.String({ description: "New comma-separated tags" })),
       supersede: Type.Optional(Type.Boolean({ description: "Create a corrected replacement entry that supersedes this one (for wrong/outdated facts), instead of editing in place" })),
+      pinned: Type.Optional(Type.Boolean({ description: "Pin/unpin: pinned memories are always injected into every session's context as standing instructions, regardless of project or relevance" })),
     }),
     async execute(
       _id: string,
-      params: { id: string; content?: string; importance?: number; tags?: string; supersede?: boolean },
+      params: { id: string; content?: string; importance?: number; tags?: string; supersede?: boolean; pinned?: boolean },
       _sig: AbortSignal | undefined,
       _up: AgentToolUpdateCallback<any> | undefined,
       _ctx: ExtensionContext,
@@ -331,6 +339,7 @@ export default function (pi: ExtensionAPI) {
       if (params.content) updates.content = params.content;
       if (params.importance) updates.importance = Math.min(5, Math.max(1, params.importance));
       if (params.tags) updates.tags = params.tags.split(",").map(t => t.trim()).filter(Boolean);
+      if (params.pinned !== undefined) updates.pinned = params.pinned;
 
       if (params.supersede) {
         const sup = supersedeMemory(params.id, updates);
