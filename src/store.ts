@@ -372,6 +372,42 @@ export function findSimilar(topic: string, content: string, limit = 3): MemoryEn
 }
 
 /**
+ * Fuzzy-dedupe threshold: token-shingle Jaccard similarity at which a new
+ * store merges into an existing entry instead of adding one. Env override
+ * PI_MEMORY_FUZZY_THRESHOLD (0.5–1; 1 effectively disables).
+ */
+function getFuzzyThreshold(): number {
+  const env = process.env.PI_MEMORY_FUZZY_THRESHOLD;
+  if (env) {
+    const n = parseFloat(env);
+    if (!isNaN(n) && n >= 0.5 && n <= 1) return n;
+  }
+  return 0.75;
+}
+
+/** 3-word token shingles (lowercased, words > 2 chars) of a text. */
+function shingleSet(text: string): Set<string> {
+  const words = text.toLowerCase().split(/\W+/).filter(w => w.length > 2);
+  const shingles = new Set<string>();
+  for (let i = 0; i + 2 < words.length; i++) {
+    shingles.add(words[i] + " " + words[i + 1] + " " + words[i + 2]);
+  }
+  if (shingles.size === 0 && words.length > 0) shingles.add(words.join(" "));
+  return shingles;
+}
+
+/** Jaccard similarity of two texts' shingle sets (0–1). */
+function shingleJaccard(a: string, b: string): number {
+  if (!a || !b) return 0;
+  const A = shingleSet(a);
+  const B = shingleSet(b);
+  if (A.size === 0 || B.size === 0) return 0;
+  let inter = 0;
+  for (const s of A) if (B.has(s)) inter++;
+  return inter / (A.size + B.size - inter);
+}
+
+/**
  * Store a new memory entry. Auto-populates sessionId if PI_SESSION_ID is set.
  * Deduplicates: if an entry with the same topic + project + category exists,
  * updates it instead of creating a duplicate.
@@ -396,7 +432,7 @@ export function storeMemory(
   // Superseded entries are skipped: post-correction stores merge into the
   // ACTIVE claim, never resurrect the stale one.
   const existing = store.entries.findIndex(e =>
-    e.topic === entry.topic &&
+    e.topic.trim().toLowerCase() === entry.topic.trim().toLowerCase() &&
     e.project === project &&
     e.category === entry.category &&
     !e.superseded_by
@@ -404,10 +440,11 @@ export function storeMemory(
 
   const now = new Date().toISOString();
 
-  if (existing !== -1) {
-    // Merge content, update timestamp, boost importance
-    const old = store.entries[existing];
-    store.entries[existing] = {
+  // Shared merge semantics for exact and fuzzy dedup: longer content wins,
+  // importance maxes, tags union, suspicion flags union.
+  const applyMerge = (idx: number, action: string, extra?: Record<string, unknown>) => {
+    const old = store.entries[idx];
+    store.entries[idx] = {
       ...old,
       timestamp: now,
       sessionId: sessionId || old.sessionId,
@@ -419,14 +456,43 @@ export function storeMemory(
     // Security: union suspicion flags — poisoning can also arrive via merge
     const mergeReasons = scanSuspicious(entry.content || "");
     if (mergeReasons.length > 0 || old.suspicious) {
-      store.entries[existing].suspicious = true;
-      store.entries[existing].suspicionReasons = [
+      store.entries[idx].suspicious = true;
+      store.entries[idx].suspicionReasons = [
         ...new Set([...(old.suspicionReasons || []), ...mergeReasons]),
       ];
     }
-    auditEvent("merge", store.entries[existing], { sessionId });
+    auditEvent(action, store.entries[idx], { sessionId, ...extra });
     markDirty(store);
-    return { entry: store.entries[existing], updated: true };
+    return { entry: store.entries[idx], updated: true };
+  };
+
+  if (existing !== -1) {
+    return applyMerge(existing, "merge");
+  }
+
+  // Fuzzy dedupe (mem0-inspired entity linking): near-identical CONTENT under
+  // the same project+category is an update intent, not a new fact — the
+  // case-variant session floods showed what a miss costs. 3-word token
+  // shingles + Jaccard; threshold via PI_MEMORY_FUZZY_THRESHOLD (0.75).
+  const fuzzyThreshold = getFuzzyThreshold();
+  if (fuzzyThreshold < 1) {
+    let bestIdx = -1;
+    let bestSim = 0;
+    for (let i = 0; i < store.entries.length; i++) {
+      const e = store.entries[i];
+      if (e.project !== project || e.category !== entry.category || e.superseded_by) continue;
+      const sim = shingleJaccard(entry.content || "", e.content);
+      if (sim > bestSim) {
+        bestSim = sim;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx !== -1 && bestSim >= fuzzyThreshold) {
+      return applyMerge(bestIdx, "fuzzy-merge", {
+        similarity: Number(bestSim.toFixed(3)),
+        newTopic: entry.topic,
+      });
+    }
   }
 
   // Write-time flood guard: projects past their active-entry cap only accept

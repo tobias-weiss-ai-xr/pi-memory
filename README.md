@@ -57,6 +57,9 @@ Search results are sorted by `(importance × 60%) + (recency × 40%)` — a crit
 
 ### 🔄 Smart Dedup
 
+### 🧹 Fuzzy Dedupe
+Near-identical content under the same project+category merges instead of accumulating (token-shingle Jaccard ≥ 0.75, `PI_MEMORY_FUZZY_THRESHOLD` to tune or set to 1 to disable). Exact-topic dedup is now case/whitespace-insensitive. Merge semantics: longer content wins, importance maxes, tags union, suspicion flags union.
+
 ### 🚧 Per-Project Quota (flood guard)
 Projects over their entry cap (default 60, `PI_MEMORY_MAX_PER_PROJECT`) only accept importance ≥ 4 stores — a benchmark or runaway session can no longer pollute the store. Merges into existing entries are always exempt; rejections are audited and reported, never silent.
 

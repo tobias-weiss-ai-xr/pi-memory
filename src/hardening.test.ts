@@ -413,9 +413,13 @@ describe("compactStore", () => {
   });
 
   it("summarizes oversized low-value entries, never deletes by default, backs up first", () => {
-    const long = "Sentence one is informative. ".repeat(40) + "Final sentence concludes.";
     for (let i = 0; i < 20; i++) {
-      storeMemory({ category: "insight", topic: `bulk ${i}`, content: long, importance: 2 });
+      storeMemory({
+        category: "insight",
+        topic: `bulk ${i}`,
+        content: `Sentence entry${i} is informative. `.repeat(40) + "Final sentence concludes.",
+        importance: 2,
+      });
     }
     flush();
     const r = maintenance.compactStore({ budgetBytes: 2048, force: true });
@@ -427,8 +431,9 @@ describe("compactStore", () => {
     // summarized content is shorter + marked
     flush();
     const raw = JSON.parse(fs.readFileSync(getStorePath(), "utf-8"));
+    const single = "Sentence entry0 is informative. ".repeat(40) + "Final sentence concludes.";
     const anySummarized = raw.entries.some((e: any) =>
-      e.topic.startsWith("bulk") && e.content.length < long.length && e.content.endsWith("[…]")
+      e.topic.startsWith("bulk") && e.content.length < single.length && e.content.endsWith("[…]")
     );
     expect(anySummarized).toBe(true);
   });

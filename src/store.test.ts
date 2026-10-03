@@ -329,7 +329,7 @@ describe("findSimilar", () => {
     const byContent = storeMemory({
       category: "insight",
       topic: "Network performance",
-      content: "Networking between containers and VPN hosts",
+      content: "Container networking and host discovery between VPN endpoints",
       tags: ["network"],
       importance: 3,
     });
@@ -721,6 +721,55 @@ describe("per-project quota", () => {
       expect(res.rejected).toBeDefined();
     } finally {
       delete process.env.PI_MEMORY_MAX_PER_PROJECT;
+    }
+  });
+});
+
+// ─── Fuzzy dedupe (mem0-inspired pollution control) ─────────────────────────
+
+describe("fuzzy dedupe", () => {
+  beforeEach(resetStore);
+
+  it("same topic in different case merges (not a new entry)", () => {
+    storeMemory({ category: "insight", topic: "Docker Port Conflict", content: "Two containers cannot bind the same host port", tags: [], importance: 3, project: "a" });
+    const res = storeMemory({ category: "insight", topic: "docker port conflict ", content: "Two containers cannot bind the same host port", tags: [], importance: 3, project: "a" });
+    expect(res.updated).toBe(true);
+    expect(getStats().total).toBe(1);
+  });
+
+  it("near-identical content with different topic fuzzy-merges", () => {
+    storeMemory({ category: "warning", topic: "Postgres port", content: "Never publish 5433 on this host: host-native postgres binds it; use 5434 for containers", tags: ["docker"], importance: 4, project: "infra" });
+    const res = storeMemory({ category: "warning", topic: "Port 5433 reserved", content: "Never publish 5433 on this host: host-native postgres binds it; use 5434 for containers", tags: ["ports"], importance: 3, project: "infra" });
+    expect(res.updated).toBe(true);
+    expect(getStats().total).toBe(1);
+    expect(res.entry.importance).toBe(4);
+    expect(res.entry.tags).toContain("ports");
+    expect(res.entry.tags).toContain("docker");
+  });
+
+  it("different facts with overlapping words are stored separately", () => {
+    storeMemory({ category: "insight", topic: "Bun install", content: "bun install with frozen lockfile requires that the lockfile is committed to the repository before CI can pass", tags: [], importance: 3, project: "js" });
+    const res = storeMemory({ category: "insight", topic: "Bun test", content: "bun test runs property based tests with fast-check when it is installed as a dev dependency first", tags: [], importance: 3, project: "js" });
+    expect(res.updated).toBe(false);
+    expect(getStats().total).toBe(2);
+  });
+
+  it("fuzzy dedupe stays within project+category", () => {
+    storeMemory({ category: "warning", topic: "A", content: "the quick brown fox jumps over the lazy dog again and again every single time", tags: [], importance: 3, project: "one" });
+    const res = storeMemory({ category: "insight", topic: "B", content: "the quick brown fox jumps over the lazy dog again and again every single time", tags: [], importance: 3, project: "two" });
+    expect(res.updated).toBe(false);
+    expect(getStats().total).toBe(2);
+  });
+
+  it("env override PI_MEMORY_FUZZY_THRESHOLD=1 disables fuzzy merging", () => {
+    process.env.PI_MEMORY_FUZZY_THRESHOLD = "1";
+    try {
+      storeMemory({ category: "warning", topic: "X", content: "alpha beta gamma delta epsilon zeta eta theta iota kappa", tags: [], importance: 3, project: "p" });
+      const res = storeMemory({ category: "warning", topic: "Y", content: "alpha beta gamma delta epsilon zeta eta theta iota kappa", tags: [], importance: 3, project: "p" });
+      expect(res.updated).toBe(false);
+      expect(getStats().total).toBe(2);
+    } finally {
+      delete process.env.PI_MEMORY_FUZZY_THRESHOLD;
     }
   });
 });
