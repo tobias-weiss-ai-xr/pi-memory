@@ -60,6 +60,9 @@ Search results are sorted by `(importance × 60%) + (recency × 40%)` — a crit
 ### 🧹 Fuzzy Dedupe
 Near-identical content under the same project+category merges instead of accumulating (token-shingle Jaccard ≥ 0.75, `PI_MEMORY_FUZZY_THRESHOLD` to tune or set to 1 to disable). Exact-topic dedup is now case/whitespace-insensitive. Merge semantics: longer content wins, importance maxes, tags union, suspicion flags union.
 
+### 🤖 Session-End LLM Distillation
+Every session teardown (quit, reload, new, resume, fork) distills the user/assistant transcript via an OpenAI-compatible endpoint into a ≤120-word memory entry — sessions that end without an explicit `memory_store` still leave a durable trace. Configure via `~/.pi/agent/memory/distill.json` (`url`/`apiKey`/`model`) or `PI_MEMORY_LITELLM_*` env; `PI_MEMORY_DISTILL=0` disables; missing config = off. Zero-activity sessions store nothing. 20s cap, best-effort — failures fall back to the plain bookmark.
+
 ### 🚧 Per-Project Quota (flood guard)
 Projects over their entry cap (default 60, `PI_MEMORY_MAX_PER_PROJECT`) only accept importance ≥ 4 stores — a benchmark or runaway session can no longer pollute the store. Merges into existing entries are always exempt; rejections are audited and reported, never silent.
 

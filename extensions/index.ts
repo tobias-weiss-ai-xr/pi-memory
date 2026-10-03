@@ -41,6 +41,7 @@ import {
   type MemoryCategory,
 } from "../src/store.js";
 import { compactStore } from "../src/maintenance.js";
+import { loadDistillConfig, extractTranscript, distillSession } from "../src/distill.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -111,16 +112,34 @@ export default function (pi: ExtensionAPI) {
     const branch = getGitBranch(cwd);
     const branchTag = branch ? `, branch=${branch}` : "";
 
-    // Store an enriched session bookmark with git context
-    storeMemory({
-      category: "session",
-      topic: `Session in ${project} — ${now}${branch ? ` (${branch})` : ""}`,
-      content: `Session completed in ${project} on ${now}.${branchTag}`
-        + ` Key activities, decisions, and outcomes should be stored as separate entries using memory_store.`,
-      tags: [project, "session", now, ...(branch ? [branch] : [])],
-      importance: 2,
-      cwd,
-    });
+    // LLM distillation of the ended session (LangMem-style): replaces the
+    // thin fixed bookmark when configured (memory/distill.json or
+    // PI_MEMORY_LITELLM_* env; PI_MEMORY_DISTILL=0 disables). Sessions with
+    // no conversation store no bookmark at all — zero-activity teardowns
+    // previously wrote junk entries.
+    let transcript = "";
+    try {
+      transcript = extractTranscript(ctx.sessionManager.getEntries() as { type: string; message?: { role: string; content: unknown } }[]);
+    } catch { /* session access is best-effort */ }
+
+    let distilled: string | null = null;
+    const distillCfg = loadDistillConfig();
+    if (distillCfg && transcript) {
+      distilled = await distillSession(transcript, project, distillCfg);
+    }
+
+    if (distilled || transcript.trim().length > 0) {
+      storeMemory({
+        category: "session",
+        topic: `Session in ${project} — ${now}${branch ? ` (${branch})` : ""}`,
+        content: distilled
+          ?? `Session completed in ${project} on ${now}.${branchTag}`
+            + ` Key activities, decisions, and outcomes should be stored as separate entries using memory_store.`,
+        tags: [project, "session", now, ...(distilled ? ["distilled"] : []), ...(branch ? [branch] : [])],
+        importance: 2,
+        cwd,
+      });
+    }
 
     // Prune old low-importance entries (auto-maintenance, TTL from PI_MEMORY_TTL_DAYS)
     const ttlDays = getTTLDays();
