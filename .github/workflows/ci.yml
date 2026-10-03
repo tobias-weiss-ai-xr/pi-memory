@@ -11,45 +11,20 @@ jobs:
     runs-on: [self-hosted, ci-host]
     steps:
       - uses: actions/checkout@v4
-      
-      - name: Cache npm dependencies
-        uses: actions/cache@v4
+      - uses: oven-sh/setup-bun@v2
         with:
-          path: node_modules
-          key: ${{ runner.os }}-npm-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-npm-
-      
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-      - run: |
-          if [ ! -d node_modules ]; then
-            npm ci
-          fi
-      - run: npx tsc --noEmit
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
         name: TypeScript check
 
   test:
     runs-on: [self-hosted, ci-host]
     steps:
       - uses: actions/checkout@v4
-      
-      - name: Cache npm dependencies
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: ${{ runner.os }}-npm-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-npm-
-      
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - run: |
-          if [ ! -d node_modules ]; then
-            bun install --frozen-lockfile
-          fi
+      - run: bun install --frozen-lockfile
       - run: bun run test
         name: Run tests
