@@ -68,6 +68,17 @@ let cachedStore: MemoryStore | null = null;
 let saveTimeout: ReturnType<typeof setTimeout> | null = null;
 let isDirty = false;
 
+// External-change detection: mtime of STORE_FILE as this process last saw
+// (or wrote) it. A different mtime at flush time means an external writer
+// (curation script, purge, import, another session) changed the store — the
+// disk copy is then authoritative for everything we did not touch.
+let lastKnownMtimeMs: number | null = null;
+// Entry ids created/edited by THIS process since load, replayed on top of an
+// externally-changed disk store. localDeletes: ids we removed that must stay
+// removed even when the disk copy (older or racing) still has them.
+const localEdits = new Set<string>();
+const localDeletes = new Set<string>();
+
 // Access tracking for rate-distortion forgetting and tier promotion.
 // Side file (access-tracking.json) is the durable record; data is mirrored
 // into entry.access_count / entry.last_accessed so exports carry it too.
@@ -112,7 +123,7 @@ export function recordAccess(id: string): void {
     if (e) {
       e.access_count = accessCounts.get(id);
       e.last_accessed = now;
-      markDirty(cachedStore);
+      markDirty(cachedStore, id);
     }
   }
   // Persist to disk (behind a timeout to batch)
@@ -159,12 +170,21 @@ function scheduleAccessPersist(): void {
  * Load the store from disk (once, then cached in memory).
  * Subsequent calls return the cached version instantly.
  */
+function statMtimeMs(): number | null {
+  try {
+    return fs.statSync(STORE_FILE).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 function load(): MemoryStore {
   if (cachedStore) return cachedStore;
   ensureDir();
   try {
     const raw = fs.readFileSync(STORE_FILE, "utf-8");
     cachedStore = JSON.parse(raw) as MemoryStore;
+    lastKnownMtimeMs = statMtimeMs();
     return cachedStore;
   } catch (err) {
     // If file exists but is corrupted, back it up before resetting
@@ -185,10 +205,16 @@ function load(): MemoryStore {
 /**
  * Mark the in-memory store as dirty and schedule a deferred write.
  * Multiple writes within the same tick are batched into one disk write.
+ * `editedId` records that THIS process touched that entry, so a flush that
+ * finds an externally-changed disk store replays the edit on top of it.
  */
-function markDirty(store: MemoryStore): void {
+function markDirty(store: MemoryStore, editedId?: string): void {
   cachedStore = store;
   isDirty = true;
+  if (editedId) {
+    localEdits.add(editedId);
+    localDeletes.delete(editedId);
+  }
   if (saveTimeout === null) {
     // Use queueMicrotask to batch writes within the same event loop tick
     saveTimeout = setTimeout(() => {
@@ -206,6 +232,7 @@ function writeStoreFile(data: string): void {
   const tmp = STORE_FILE + ".tmp";
   fs.writeFileSync(tmp, data, "utf-8");
   fs.renameSync(tmp, STORE_FILE);
+  lastKnownMtimeMs = statMtimeMs();
 }
 
 /**
@@ -218,20 +245,34 @@ export function flush(): void {
   }
   if (isDirty && cachedStore) {
     ensureDir();
-    // Merge disk-only entries before writing: another pi session or an import
-    // may have added memories since our cache was loaded. Cache wins conflicts.
-    // ponytail: resurrects entries deleted concurrently in another session —
-    // acceptable at homelab scale; upgrade to mtime-check + newer-wins merge if it bites.
-    try {
-      const disk = JSON.parse(fs.readFileSync(STORE_FILE, "utf-8")) as MemoryStore;
-      if (disk && Array.isArray(disk.entries)) {
-        const known = new Set(cachedStore.entries.map(e => e.id));
-        for (const e of disk.entries) {
-          if (!known.has(e.id)) cachedStore.entries.push(e);
+    const mtime = statMtimeMs();
+    const externalChange = mtime !== null && lastKnownMtimeMs !== null && mtime !== lastKnownMtimeMs;
+    if (externalChange) {
+      // An external writer (curation, purge, import, another session) changed
+      // the store since we last saw it. The disk copy is authoritative for
+      // everything we did not touch: rebuild from disk, then replay our local
+      // edits and keep our deletions. This respects external purges instead
+      // of resurrecting their victims.
+      try {
+        const disk = JSON.parse(fs.readFileSync(STORE_FILE, "utf-8")) as MemoryStore;
+        if (disk && Array.isArray(disk.entries)) {
+          const byId = new Map<string, MemoryEntry>();
+          for (const e of disk.entries) {
+            if (!localDeletes.has(e.id)) byId.set(e.id, e);
+          }
+          for (const id of localEdits) {
+            const mine = cachedStore.entries.find(x => x.id === id);
+            if (mine) byId.set(id, mine);
+          }
+          cachedStore.entries = [...byId.values()];
         }
-      }
-    } catch { /* disk unreadable/missing — write cache as-is */ }
+      } catch { /* disk unreadable/missing — write cache as-is */ }
+    }
+    // No external change: disk is exactly our last write (mtime proves nobody
+    // else touched it), so overwriting with the cache cannot lose anything.
     writeStoreFile(JSON.stringify(cachedStore, null, 2));
+    localEdits.clear();
+    localDeletes.clear();
     isDirty = false;
   }
 }
@@ -244,6 +285,9 @@ export function invalidateCache(): void {
   if (isDirty && cachedStore) flush();
   cachedStore = null;
   isDirty = false;
+  localEdits.clear();
+  localDeletes.clear();
+  lastKnownMtimeMs = null;
 }
 
 /**
@@ -462,7 +506,7 @@ export function storeMemory(
       ];
     }
     auditEvent(action, store.entries[idx], { sessionId, ...extra });
-    markDirty(store);
+    markDirty(store, store.entries[idx].id);
     return { entry: store.entries[idx], updated: true };
   };
 
@@ -536,7 +580,7 @@ export function storeMemory(
   };
   store.entries.push(newEntry);
   auditEvent("store", newEntry, suspicionReasons.length > 0 ? { suspicionReasons } : undefined);
-  markDirty(store);
+  markDirty(store, newEntry.id);
 
   // Find similar entries for dedup hints (skip if it was an exact duplicate)
   const similar = findSimilar(entry.topic, entry.content || "", 3);
@@ -1162,6 +1206,8 @@ export function deleteMemory(id: string): boolean {
   if (idx === -1) return false;
   auditEvent("delete", store.entries[idx]);
   store.entries.splice(idx, 1);
+  localDeletes.add(id);
+  localEdits.delete(id);
   markDirty(store);
   return true;
 }
@@ -1180,7 +1226,7 @@ export function updateMemory(id: string, updates: Partial<Omit<MemoryEntry, "id"
     tags: updates.tags || store.entries[idx].tags,
   };
   auditEvent("update", store.entries[idx]);
-  markDirty(store);
+  markDirty(store, id);
   return store.entries[idx];
 }
 
@@ -1284,7 +1330,8 @@ export function supersedeMemory(
   store.entries.push(newEntry);
 
   auditEvent("supersede", newEntry, { supersededId: old.id });
-  markDirty(store);
+  markDirty(store, old.id);
+  markDirty(store, newEntry.id);
   return { replacement: newEntry, superseded: old };
 }
 
@@ -1321,6 +1368,9 @@ export function importMemories(json: string, merge = true): number {
     store.entries = imported.entries;
   }
 
+  // Bulk op: every surviving id is a local edit, so an external change at
+  // flush time cannot drop the import.
+  for (const e of store.entries) localEdits.add(e.id);
   markDirty(store);
   return store.entries.length - existing;
 }
@@ -1448,6 +1498,11 @@ export function pruneOldMemories(maxAgeDays?: number, minImportance = 3): number
     e.importance >= minImportance ||
     new Date(e.timestamp).getTime() > cutoff
   );
+  // Bulk delete: pruned ids must stay deleted even if the disk copy still has them
+  for (const e of toPrune) {
+    localDeletes.add(e.id);
+    localEdits.delete(e.id);
+  }
   auditEvent("prune", { topic: `${toPrune.length} entries`, project: "*" }, { removed: before - store.entries.length, maxAgeDays: days, minImportance });
   markDirty(store);
   return before - store.entries.length;
@@ -1614,6 +1669,14 @@ export function getStorePath(): string {
 export function compactStoreEntries(replacement?: MemoryEntry[]): MemoryEntry[] {
   const store = load();
   if (replacement) {
+    // Wholesale replace (compaction): replacement ids are local edits; ids
+    // that vanish are local deletes.
+    const prevIds = new Set(store.entries.map(e => e.id));
+    for (const e of replacement) {
+      localEdits.add(e.id);
+      prevIds.delete(e.id);
+    }
+    for (const id of prevIds) localDeletes.add(id);
     store.entries = replacement;
     markDirty(store);
   }

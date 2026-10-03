@@ -773,3 +773,64 @@ describe("fuzzy dedupe", () => {
     }
   });
 });
+
+describe("flush vs external store changes (mtime rebase)", () => {
+  beforeEach(resetStore);
+
+  const readDisk = (): { entries: { id: string; importance?: number }[] } =>
+    JSON.parse(fs.readFileSync(getStorePath(), "utf-8"));
+
+  it("respects an external purge instead of resurrecting deleted entries", () => {
+    storeMemory({ category: "insight", topic: "A", content: "keep me around for the purge test", tags: [], importance: 3, project: "p" });
+    storeMemory({ category: "insight", topic: "B", content: "purge victim with distinct content entirely", tags: [], importance: 3, project: "p" });
+    flush();
+
+    // External curation removes B directly on disk
+    const disk = readDisk();
+    expect(disk.entries.length).toBe(2);
+    const external = disk.entries.filter(e => !(e as { content?: string }).content?.includes("purge victim"));
+    fs.writeFileSync(getStorePath(), JSON.stringify({ entries: external }, null, 2));
+
+    // This process then stores something new and flushes
+    storeMemory({ category: "insight", topic: "C", content: "written after the external purge happened", tags: [], importance: 3, project: "p" });
+    flush();
+
+    const after = readDisk();
+    expect(after.entries.length).toBe(2);
+    expect(after.entries.some(e => (e as { content?: string }).content?.includes("purge victim"))).toBe(false);
+    expect(after.entries.some(e => (e as { content?: string }).content?.includes("external purge happened"))).toBe(true);
+  });
+
+  it("preserves local edits across an external change", () => {
+    const { entry } = storeMemory({ category: "insight", topic: "E", content: "editable entry for the rebase test", tags: [], importance: 3, project: "p" });
+    flush();
+
+    // External touch (mtime bump) without touching our entry
+    const disk = readDisk();
+    fs.writeFileSync(getStorePath(), JSON.stringify(disk, null, 2));
+
+    updateMemory(entry.id, { importance: 5 });
+    flush();
+
+    const after = readDisk();
+    expect(after.entries.find(e => e.id === entry.id)?.importance).toBe(5);
+  });
+
+  it("keeps local deletions across an external change and keeps external additions", () => {
+    const { entry: doomed } = storeMemory({ category: "insight", topic: "D", content: "deleted locally then externally touched store", tags: [], importance: 3, project: "p" });
+    flush();
+
+    // External writer adds an entry
+    const disk = readDisk();
+    const added = { id: "ext-1", type: "memory", topic: "ext", content: "external import adds this entry to the store", category: "insight", tags: [], importance: 2, project: "p", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), access_count: 0 };
+    disk.entries.push(added);
+    fs.writeFileSync(getStorePath(), JSON.stringify(disk, null, 2));
+
+    expect(deleteMemory(doomed.id)).toBe(true);
+    flush();
+
+    const after = readDisk();
+    expect(after.entries.some(e => e.id === doomed.id)).toBe(false);
+    expect(after.entries.some(e => e.id === "ext-1")).toBe(true);
+  });
+});
