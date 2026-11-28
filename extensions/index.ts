@@ -196,7 +196,10 @@ export default function (pi: ExtensionAPI) {
         results = results.filter(r => r.category === params.category);
       }
       if (params.project) {
-        results = results.filter(r => r.project === params.project);
+        // Canonical project ids are lowercase (store.ts lowercases on write); compare
+        // case-insensitively so a caller passing "World-Office" does not silently lose entries.
+        const want = params.project.toLowerCase();
+        results = results.filter(r => r.project.toLowerCase() === want);
       }
 
       if (results.length === 0) {
