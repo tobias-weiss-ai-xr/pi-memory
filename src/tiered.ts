@@ -60,7 +60,10 @@ export class GraphitiClient {
   private scriptPath: string;
   private groupId: string;
 
-  constructor(groupId: string = "pi-memory") {
+  // ponytail: NO hyphen — FalkorDB/RediSearch parses `-` in `(@group_id:"pi-memory")` as a
+  // negation operator → "Syntax error near pi", and the server's queue worker silently fails every
+  // episode in a hyphenated group (get_episodes then returns nothing, forever).
+  constructor(groupId: string = "pimemory") {
     // Try common locations for graphiti-mcp.sh
     const candidates = [
       process.env.GRAPHITI_SCRIPT,
