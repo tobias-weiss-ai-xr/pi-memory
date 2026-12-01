@@ -218,7 +218,10 @@ function markDirty(store: MemoryStore, editedId?: string): void {
  * on POSIX, so the store file is always either the old or the new complete JSON.
  */
 function writeStoreFile(data: string): void {
-  const tmp = STORE_FILE + ".tmp";
+  // ponytail: pid-unique tmp — several agent processes share this store file
+  // (af workers run in parallel); with a shared ".tmp" name one process's
+  // renameSync steals another's tmp and the loser crashes with ENOENT.
+  const tmp = STORE_FILE + "." + process.pid + ".tmp";
   fs.writeFileSync(tmp, data, "utf-8");
   fs.renameSync(tmp, STORE_FILE);
 }

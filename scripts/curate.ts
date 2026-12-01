@@ -28,6 +28,10 @@ import { GraphitiClient, DEFAULT_RULES } from "../src/tiered";
 
 const DRY = process.argv.includes("--dry-run") || process.env.PI_MEMORY_CURATE_DRY === "1";
 const TTL_DAYS = Number(process.env.PI_MEMORY_TTL_DAYS ?? 365);
+// Graphiti processes episodes on a SERIAL per-group worker at ~5 min each (reasoning-model
+// extraction). A daily run must trickle, never burst: cap promotions per run; the rest waits for
+// tomorrow. First backfill (275 ★5) drains over ~9 days. Raise for a one-off catch-up.
+const PROMOTE_LIMIT = Number(process.env.PI_MEMORY_PROMOTE_LIMIT ?? 30);
 
 // graphiti-mcp.sh calls bare `python3`; the agent venv shim on PATH is dead (target gone, exits 0 with empty
 // output), which makes GraphitiClient.isAvailable() report "unavailable". Put the real interpreter first.
@@ -63,14 +67,17 @@ function main(): void {
   const threshold = DEFAULT_RULES.episodic_to_longterm_importance_threshold;
   const candidates = entries.filter(e => e.importance >= threshold && e.tier !== "long-term");
   console.log(`[curate] promotion candidates: ${candidates.length} of ${entries.length} active (importance >= ${threshold}, not yet long-term)`);
+  // oldest first so the backfill is deterministic; capped so the serial worker never gets a burst
+  const batch = candidates.sort((a, b) => a.timestamp.localeCompare(b.timestamp)).slice(0, PROMOTE_LIMIT);
+  if (candidates.length > batch.length) console.log(`[curate] capping this run to ${batch.length} (PI_MEMORY_PROMOTE_LIMIT); ${candidates.length - batch.length} wait for the next run`);
 
-  if (candidates.length > 0 && !DRY) {
+  if (batch.length > 0 && !DRY) {
     const graphiti = new GraphitiClient("pimemory"); // no hyphen: see GraphitiClient ctor
     if (!graphiti.isAvailable()) {
       console.warn("[curate] graphiti unavailable — promotion skipped (store still pruned/compacted)");
     } else {
       let promoted = 0, failed = 0;
-      for (const e of candidates) {
+      for (const e of batch) {
         const tiered = {
           ...e, tier: "long-term" as const,
           tier_timestamp: new Date().toISOString(),
