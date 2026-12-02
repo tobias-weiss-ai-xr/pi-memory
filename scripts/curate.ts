@@ -18,6 +18,12 @@
  *
  *   bun scripts/curate.ts            # run
  *   bun scripts/curate.ts --dry-run  # report only, write nothing
+ *   bun scripts/curate.ts --resend-after 2026-12-01   # re-promote everything queued since that date
+ *
+ * "Queued" ≠ "landed": Graphiti's queue is in-memory (a server restart drops it) and
+ * extraction can fail per episode. --resend-after reopens long-term entries by their
+ * promotion timestamp so a known-bad window gets pushed again (Graphiti merges
+ * duplicate entities; only the episode nodes duplicate).
  */
 import {
   compactStoreEntries, flush, getStats, pruneOldMemories, updateMemory, isActive,
@@ -32,6 +38,8 @@ const TTL_DAYS = Number(process.env.PI_MEMORY_TTL_DAYS ?? 365);
 // extraction). A daily run must trickle, never burst: cap promotions per run; the rest waits for
 // tomorrow. First backfill (275 ★5) drains over ~9 days. Raise for a one-off catch-up.
 const PROMOTE_LIMIT = Number(process.env.PI_MEMORY_PROMOTE_LIMIT ?? 30);
+const argvFlag = (flag: string): string | undefined => { const i = process.argv.indexOf(flag); return i >= 0 ? process.argv[i + 1] : undefined; };
+const resendAfter = argvFlag("--resend-after");
 
 // graphiti-mcp.sh calls bare `python3`; the agent venv shim on PATH is dead (target gone, exits 0 with empty
 // output), which makes GraphitiClient.isAvailable() report "unavailable". Put the real interpreter first.
@@ -64,11 +72,19 @@ function main(): void {
 
   // 3 ── promote ★5 (default rule: episodic_to_longterm_importance_threshold) to Graphiti
   const entries = loadRaw().filter(isActive);
+  // keyed on `timestamp` (updateMemory stamps it at promotion time); tier_timestamp is not persisted by every writer
+  const reopen = resendAfter ? entries.filter(e => e.tier === "long-term" && e.timestamp >= resendAfter) : [];
+  if (reopen.length && !DRY) for (const e of reopen) updateMemory(e.id, { tier: "episodic" });
+  console.log(`[curate] resend: ${reopen.length} long-term entries since ${resendAfter ?? "-"}${reopen.length && DRY ? " (dry-run, not reopened)" : ""}`);
   const threshold = DEFAULT_RULES.episodic_to_longterm_importance_threshold;
-  const candidates = entries.filter(e => e.importance >= threshold && e.tier !== "long-term");
+  const reopened = new Set(reopen.map(e => e.id));
+  const candidates = entries.filter(e => e.importance >= threshold && (e.tier !== "long-term" || reopened.has(e.id)));
   console.log(`[curate] promotion candidates: ${candidates.length} of ${entries.length} active (importance >= ${threshold}, not yet long-term)`);
-  // oldest first so the backfill is deterministic; capped so the serial worker never gets a burst
-  const batch = candidates.sort((a, b) => a.timestamp.localeCompare(b.timestamp)).slice(0, PROMOTE_LIMIT);
+  // oldest first so the backfill is deterministic; capped so the serial worker never gets a burst.
+  // A resend goes first: reopened entries are the newest by timestamp and would else wait behind the backlog.
+  const batch = candidates
+    .sort((a, b) => Number(reopened.has(b.id)) - Number(reopened.has(a.id)) || a.timestamp.localeCompare(b.timestamp))
+    .slice(0, PROMOTE_LIMIT);
   if (candidates.length > batch.length) console.log(`[curate] capping this run to ${batch.length} (PI_MEMORY_PROMOTE_LIMIT); ${candidates.length - batch.length} wait for the next run`);
 
   if (batch.length > 0 && !DRY) {
@@ -91,7 +107,8 @@ function main(): void {
           failed++;
         }
       }
-      console.log(`[curate] promoted to graphiti: ${promoted}${failed ? `, failed ${failed} (left episodic, retried next run)` : ""}`);
+      // accepted by the server's queue only — landing is async and can still fail
+      console.log(`[curate] queued to graphiti: ${promoted}${failed ? `, failed ${failed} (left episodic, retried next run)` : ""}`);
     }
   }
 
