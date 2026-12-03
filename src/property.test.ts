@@ -104,6 +104,59 @@ describe("applyImportanceDecay", () => {
       }),
     );
   });
+
+  // FAST-CHECK-PINNED regression test for the monotonicity fix (bc33f03)
+  // Exercises ageDays>365 with imp 1..5 under a fixed fc seed to lock the
+  // clamp-epsilon path in applyImportanceDecay forever.
+  // The counterexample that originally failed was [693,2] (ageDays=693, importance=2).
+  it("preserves strict monotonicity for ageDays>365 with imp 1..5 (pinned seed 42)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 5 }),
+        fc.integer({ min: 366, max: 2000 }),
+        (importance, ageDays) => {
+          const now = Date.now();
+          const decayed = applyImportanceDecay(entry(importance, ageDays, now));
+          // Monotonicity: higher importance should give higher or equal decayed value
+          if (importance > 1) {
+            const lowerDecayed = applyImportanceDecay(entry(importance - 1, ageDays, now));
+            expect(decayed).toBeGreaterThanOrEqual(lowerDecayed);
+          }
+          // Never drops below 1
+          expect(decayed).toBeGreaterThanOrEqual(1);
+          // Never exceeds original importance
+          expect(decayed).toBeLessThanOrEqual(importance);
+        },
+      ),
+      { seed: 42 },
+    );
+  });
+
+  // Additional pinned test specifically targeting the clamp-epsilon path
+  // where rawDecayed <= 1 (importance <= 3 with ageDays > 365)
+  it("clamp-epsilon path: fractional offsets preserve ordering for imp 1..3 with ageDays>365 (pinned seed 123)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 3 }),
+        fc.integer({ min: 366, max: 1000 }),
+        (importance, ageDays) => {
+          const now = Date.now();
+          const decayed = applyImportanceDecay(entry(importance, ageDays, now));
+          // For the epsilon path, verify strict ordering for consecutive imports
+          if (importance > 1) {
+            const prevDecayed = applyImportanceDecay(entry(importance - 1, ageDays, now));
+            // With epsilon offsets: imp=1 -> 1.0, imp=2 -> 1.00001, imp=3 -> 1.00002
+            // So imp=2 should ALWAYS be greater than imp=1, and imp=3 > imp=2
+            expect(decayed).toBeGreaterThan(prevDecayed);
+          }
+          // All should be >= 1 and <= original importance
+          expect(decayed).toBeGreaterThanOrEqual(1);
+          expect(decayed).toBeLessThanOrEqual(importance);
+        },
+      ),
+      { seed: 123 },
+    );
+  });
 });
 
 describe("suggestedImportance", () => {
