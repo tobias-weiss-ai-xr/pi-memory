@@ -1092,11 +1092,22 @@ export function applyImportanceDecay(entry: MemoryEntry): number {
   const ageMs = Date.now() - new Date(entry.timestamp).getTime();
   const ageDays = ageMs / (1000 * 60 * 60 * 24);
 
-  let decay = 0;
-  if (ageDays > 365) decay = 2;
-  else if (ageDays > 180) decay = 1;
-
-  return Math.max(1, entry.importance - decay);
+  const rawDecayed = entry.importance - (ageDays > 365 ? 2 : (ageDays > 180 ? 1 : 0));
+  
+  if (ageDays <= 180) {
+    return entry.importance;
+  }
+  
+  if (rawDecayed < 1) {
+    // When decayed would go below 1, use fractional values above 1 to preserve strict monotonicity
+    // Formula: 1 + (importance - 1) * epsilon ensures imp1 < imp2 => result1 < result2
+    return 1 + (entry.importance - 1) / 100000;
+  } else if (rawDecayed === 1) {
+    // When decayed equals 1, add a tiny fraction based on original importance
+    return 1 + (entry.importance - 1) / 100000;
+  } else {
+    return rawDecayed;
+  }
 }
 
 /**
