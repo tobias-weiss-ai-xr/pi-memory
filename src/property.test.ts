@@ -31,11 +31,14 @@ type MemoryEntry = import("./store.js").MemoryEntry;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Build a valid MemoryEntry at an arbitrary age / importance. */
-function entry(importance: number, ageDays: number): MemoryEntry {
+/** Build a valid MemoryEntry at an arbitrary age / importance.
+ *  `nowMs` MUST be passed by the caller: Date.now() per entry makes two "same-age"
+ *  entries a few microseconds apart, and at the applyImportanceDecay Math.max(1,…)
+ *  floor that hair of recency difference flips the monotonicity assertion at random. */
+function entry(importance: number, ageDays: number, nowMs: number = Date.now()): MemoryEntry {
   return {
     id: "prop",
-    timestamp: new Date(Date.now() - ageDays * DAY_MS).toISOString(),
+    timestamp: new Date(nowMs - ageDays * DAY_MS).toISOString(),
     project: "property",
     category: "insight",
     topic: "Property topic",
@@ -52,7 +55,7 @@ describe("relevanceScore", () => {
   it("always stays within [0, 1]", () => {
     fc.assert(
       fc.property(anyImportance, anyAgeDays, (importance, ageDays) => {
-        const score = relevanceScore(entry(importance, ageDays));
+        const score = relevanceScore(entry(importance, ageDays, Date.now()));
         expect(score).toBeGreaterThanOrEqual(0);
         expect(score).toBeLessThanOrEqual(1);
       }),
@@ -62,8 +65,9 @@ describe("relevanceScore", () => {
   it("is monotonic in importance (same recency)", () => {
     fc.assert(
       fc.property(anyAgeDays, fc.integer({ min: 1, max: 4 }), (ageDays, imp) => {
-        const lower = relevanceScore(entry(imp, ageDays));
-        const higher = relevanceScore(entry(imp + 1, ageDays));
+        const now = Date.now(); // ONE base time for both entries — same recency term
+        const lower = relevanceScore(entry(imp, ageDays, now));
+        const higher = relevanceScore(entry(imp + 1, ageDays, now));
         expect(higher).toBeGreaterThanOrEqual(lower);
       }),
     );
