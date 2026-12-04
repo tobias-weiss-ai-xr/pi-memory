@@ -46,6 +46,7 @@ const {
   highlightMatches,
   flush,
   invalidateCache,
+  detectProject,
 } = store;
 type MemoryCategory = import("./store.js").MemoryCategory;
 
@@ -65,6 +66,31 @@ async function resetStore(): Promise<void> {
   fs.rmSync(path.dirname(getStorePath()), { recursive: true, force: true });
   invalidateCache();
 }
+
+// ─── detectProject: canonical repo id incl. git worktrees ───────────────
+
+describe("detectProject", () => {
+  it("resolves a git WORKTREE to its main repo's remote name", () => {
+    // Hand-built fixture: git worktrees have a .git FILE ("gitdir: <main>/.git/worktrees/<n>")
+    // whose config lives in the MAIN repo — that's all detectProject reads.
+    const tmp = path.join(os.tmpdir(), `pi-mem-dp-${Date.now()}`);
+    try {
+      const config = "[remote \"origin\"]\n\turl = https://github.com/x/opensme-compose.git\n";
+      fs.mkdirSync(path.join(tmp, "main", ".git", "worktrees", "P1"), { recursive: true });
+      fs.writeFileSync(path.join(tmp, "main", ".git", "config"), config);
+      fs.mkdirSync(path.join(tmp, "wt", "P1"), { recursive: true });
+      fs.writeFileSync(path.join(tmp, "wt", "P1", ".git"), `gitdir: ${path.join(tmp, "main", ".git", "worktrees", "P1")}\n`);
+      expect(detectProject(path.join(tmp, "main"))).toBe("opensme-compose");
+      expect(detectProject(path.join(tmp, "wt", "P1"))).toBe("opensme-compose"); // was: "p1"
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to basename for non-git dirs", () => {
+    expect(detectProject("/home/u/some/dir/")).toBe("dir");
+  });
+});
 
 // ─── Pure logic: suggestedImportance ─────────────────────────────────────────
 

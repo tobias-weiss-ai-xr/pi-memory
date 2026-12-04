@@ -368,7 +368,17 @@ export function detectProject(cwd?: string): string {
   // "TaskFleet" and a dirname "taskfleet" previously split into two
   // projects, silently hiding entries from project-filtered search).
   try {
-    const gitConfig = path.join(cwd, ".git", "config");
+    let gitConfig = path.join(cwd, ".git", "config");
+    // Git WORKTREES have a .git FILE ("gitdir: <repo>/.git/worktrees/<name>")
+    // and no local config — the remote lives in the main repo's config.
+    // Without this, every agentflow/taskfleet worktree (P1, kp-1, t-l10n-fr…)
+    // became its own phantom project, fragmenting memory (59 pseudo-projects
+    // observed 2026-12-04).
+    const dotGit = path.join(cwd, ".git");
+    if (fs.existsSync(dotGit) && !fs.statSync(dotGit).isDirectory()) {
+      const gitdir = fs.readFileSync(dotGit, "utf-8").match(/gitdir:\s*(\S+)/)?.[1];
+      if (gitdir) gitConfig = path.resolve(gitdir, "..", "..", "config");
+    }
     if (fs.existsSync(gitConfig)) {
       const content = fs.readFileSync(gitConfig, "utf-8");
       const match = content.match(/url\s*=\s*.*[\/:]([^\/]+)\.git/);
