@@ -141,8 +141,18 @@ const PROMPT_DIR = path.join(BASE_DIR, "prompts");
 
 function ensureDir(dir: string = BASE_DIR): void {
   if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+    // 0o700: the memory dir holds personal knowledge + audit trails;
+    // multi-user hosts (uni lab boxes) must not let other accounts read it.
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
+  // mode only applies at creation — tighten pre-existing dirs too
+  try { fs.chmodSync(dir, 0o700); } catch { /* best effort */ }
+}
+
+/** Private write: memory files carry personal knowledge — never world-readable. */
+function writePrivate(file: string, data: string): void {
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, 0o600);
+  try { fs.writeSync(fd, data); } finally { fs.closeSync(fd); }
 }
 
 // ─── In-memory cache + deferred writes ───────────────────────────────────────
@@ -247,6 +257,7 @@ function scheduleUsagePersist(): void {
   usagePersistTimeout = setTimeout(() => {
     try {
       fs.writeFileSync(path.join(BASE_DIR, "usage-tracking.json"), JSON.stringify(Object.fromEntries(usedCounts)), "utf-8");
+      try { fs.chmodSync(path.join(BASE_DIR, "usage-tracking.json"), 0o600); } catch { /* best effort */ }
     } catch { /* best effort */ }
     usagePersistTimeout = null;
   }, 1000);
@@ -310,6 +321,7 @@ function scheduleAccessPersist(): void {
       const fs = require("node:fs");
       const accessFile = path.join(BASE_DIR, "access-tracking.json");
       fs.writeFileSync(accessFile, JSON.stringify(data), "utf-8");
+      try { fs.chmodSync(accessFile, 0o600); } catch { /* best effort */ }
     } catch {
       // Best effort
     }
@@ -376,6 +388,7 @@ function writeStoreFile(data: string): void {
   // renameSync steals another's tmp and the loser crashes with ENOENT.
   const tmp = STORE_FILE + "." + process.pid + ".tmp";
   fs.writeFileSync(tmp, data, "utf-8");
+  try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
   fs.renameSync(tmp, STORE_FILE);
 }
 
@@ -621,7 +634,7 @@ export function storeMemory(
   // details. Reject early (before dedup/merge) and name the marker so the
   // caller can store a sanitized version. Home stores are unaffected.
   if (getDomain() === "uni") {
-    const marker = findPrivateSignal(`${entry.topic}\n${entry.content ?? ""}`);
+    const marker = findPrivateSignal(`${entry.topic}\n${entry.content ?? ""}\n${(entry.tags ?? []).join(" ")}`);
     if (marker) {
       auditEvent("reject", { topic: entry.topic, project, category: entry.category }, {
         reason: "privacy-private-signal",
@@ -805,7 +818,8 @@ function auditEvent(action: string, e: { id?: string; topic?: string; project?: 
       sessionId: getSessionId(),
       ...extra,
     });
-    fs.appendFileSync(path.join(BASE_DIR, "memory-audit.jsonl"), line + "\n", "utf-8");
+    const fd = fs.openSync(path.join(BASE_DIR, "memory-audit.jsonl"), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND, 0o600);
+    try { fs.writeSync(fd, line + "\n"); } finally { fs.closeSync(fd); }
   } catch { /* best effort */ }
 }
 
@@ -1590,6 +1604,7 @@ export function importMemories(json: string, merge = true): number {
     const here = getDomain();
     let droppedForeign = 0;
     const droppedTopics: string[] = [];
+    let droppedPrivate = 0;
     for (const e of imported.entries) {
       if (existingIds.has(e.id)) continue;
       // foreign-domain entries (home export on a uni host) are dropped
@@ -1598,17 +1613,50 @@ export function importMemories(json: string, merge = true): number {
         if (droppedTopics.length < 5) droppedTopics.push(e.topic);
         continue;
       }
+      // On a uni host, even LEGACY (no-domain) entries from an imported
+      // export are scanned for private signals and dropped — a home
+      // pre-split export otherwise leaks home-infra facts to the uni store.
+      if (here === "uni") {
+        const marker = findPrivateSignal(`${e.topic}\n${e.content ?? ""}\n${(e.tags ?? []).join(" ")}`);
+        if (marker) {
+          droppedPrivate++;
+          if (droppedTopics.length < 10) droppedTopics.push(`${e.topic} [${marker.source}]`);
+          continue;
+        }
+      }
       store.entries.push(e);
       existingIds.add(e.id);
     }
-    if (droppedForeign > 0) {
-      auditEvent("import-filter", { topic: `${droppedForeign} foreign-domain (${here}) entries dropped`, project: "*" }, {
-        reason: "domain-mismatch", here, droppedForeign, droppedTopics,
+    if (droppedForeign > 0 || droppedPrivate > 0) {
+      auditEvent("import-filter", { topic: `${droppedForeign} foreign + ${droppedPrivate} private-signal entries dropped (${here})`, project: "*" }, {
+        reason: "domain-mismatch",
+        here,
+        droppedForeign,
+        droppedPrivate,
+        droppedTopics,
       });
     }
   } else {
     // Replace entire store
     store.entries = imported.entries;
+  }
+
+  // Security: imported content is EXTERNAL — run the same poisoning
+  // heuristics storeMemory applies. Flagged entries stay searchable but
+  // are excluded from auto-context, so a malicious import cannot steer
+  // a fresh session. (storeMemory's path already scans; imports bypass
+  // it by pushing directly.)
+  let flagged = 0;
+  for (const e of store.entries) {
+    const reasons = scanSuspicious(e.content || "");
+    if (reasons.length > 0 && !e.suspicious) {
+      e.suspicious = true;
+      e.suspicionReasons = reasons;
+      flagged++;
+    }
+  }
+  if (flagged > 0) {
+    auditEvent("import-poison-flag", { topic: `${flagged} imported entries flagged suspicious`, project: "*" }, { flagged });
   }
 
   // Bulk op: every surviving id is a local edit, so an external change at
@@ -1735,7 +1783,7 @@ export function pruneOldMemories(maxAgeDays?: number, minImportance = 3): number
   const backupDir = path.join(BASE_DIR, "backups");
   ensureDir(backupDir);
   const backupPath = path.join(backupDir, `pre-prune-${Date.now()}.json`);
-  fs.writeFileSync(backupPath, JSON.stringify({ entries: toPrune }, null, 2), "utf-8");
+  writePrivate(backupPath, JSON.stringify({ entries: toPrune }, null, 2));
 
   store.entries = store.entries.filter(e =>
     e.importance >= minImportance ||
@@ -1894,7 +1942,7 @@ export function writeContextPrompt(project: string): string | null {
   );
 
   const filePath = path.join(PROMPT_DIR, `${project}.md`);
-  fs.writeFileSync(filePath, lines.join("\n"), "utf-8");
+  writePrivate(filePath, lines.join("\n"));
   return filePath;
 }
 

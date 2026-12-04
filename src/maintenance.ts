@@ -105,6 +105,7 @@ export function compactStore(opts?: { budgetBytes?: number; force?: boolean }): 
   fs.mkdirSync(backupDir, { recursive: true });
   const backupPath = path.join(backupDir, `pre-compact-${Date.now()}.json`);
   fs.writeFileSync(backupPath, JSON.stringify(snapshot, null, 2), "utf-8");
+  try { fs.chmodSync(backupPath, 0o600); } catch { /* best effort */ }
 
   const { kept, deleted, summarized } = forgetter.compact(snapshot);
   const summarizedById = new Map<string, MemoryEntry>();
