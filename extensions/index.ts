@@ -308,9 +308,13 @@ export default function (pi: ExtensionAPI) {
       _ctx: ExtensionContext,
     ): Promise<AgentToolResult<any>> {
       const stats = getStats();
-      // Count entries from the current session
-      const sessionCount = searchMemories("", 999)
-        .filter(e => e.sessionId === process.env.PI_SESSION_ID).length;
+      // Count entries from the current session. Guard the env var: when
+      // PI_SESSION_ID is unset, `e.sessionId === undefined` matches every
+      // entry with no sessionId and reports the whole store as "this session".
+      const sessionId = process.env.PI_SESSION_ID;
+      const sessionCount = sessionId
+        ? searchMemories("", 99999).filter(e => e.sessionId === sessionId).length
+        : 0;
       const lines: string[] = [
         `\u{1F9E0} Pi Memory Stats`,
         `Total entries: ${stats.total}`,

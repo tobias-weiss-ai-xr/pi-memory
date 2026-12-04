@@ -88,6 +88,28 @@ const MAX_TRANSCRIPT_CHARS = 24000;
 const MIN_TRANSCRIPT_CHARS = 200;
 
 /**
+ * Distill outputs that are instructions or meta-text rather than facts —
+ * observed 2026-12-04: thin agentflow worktree transcripts produced
+ * "Session completed in p1 on …, branch=tf/P1 Key activities, decisions,
+ * and outcomes should be stored as separate entries using memory_store.",
+ * which then poisoned the store. Rejected (treated as no-distill)
+ * rather than stored.
+ */
+// Each pattern is a known meta-text/instruction shape; ANY match rejects.
+// Kept narrow on purpose: "Session completed: fixed the flake" is real content
+// and must pass — the poison is the *instruction* tail, not the words alone.
+const NON_INFORMATION_DISTILL = [
+    /should be stored as separate entries/i,
+    /key activities, decisions, and outcomes/i,
+    /no notable (activities|decisions|outcomes)/i,
+    /nothing (was )?(done|notable)/i,
+];
+
+export function isInformativeDistill(text: string): boolean {
+    return !NON_INFORMATION_DISTILL.some((re) => re.test(text));
+}
+
+/**
  * Distill a transcript via an OpenAI-compatible chat completions endpoint.
  * Returns the distilled text, or null when the transcript is too thin, the
  * call fails, times out (20s), or the response looks empty. Never throws —
@@ -127,6 +149,7 @@ export async function distillSession(
         const data = await res.json() as { choices?: { message?: { content?: unknown } }[] };
         const text = data?.choices?.[0]?.message?.content;
         if (typeof text !== "string" || text.trim().length < 20) return null;
+        if (!isInformativeDistill(text)) return null; // meta-text, not facts
         return text.trim();
     } catch {
         return null;

@@ -7,6 +7,7 @@ import {
     extractTranscript,
     buildDistillPrompt,
     distillSession,
+    isInformativeDistill,
 } from "./distill.js";
 
 describe("loadDistillConfigFrom", () => {
@@ -106,5 +107,13 @@ describe("distillSession", () => {
         expect(await distillSession(longTranscript, "p", cfg, throwing)).toBeNull();
         const empty = (async () => new Response(JSON.stringify({ choices: [{ message: { content: "  " } }] }), { status: 200 })) as unknown as typeof fetch;
         expect(await distillSession(longTranscript, "p", cfg, empty)).toBeNull();
+    });
+
+    it("rejects meta-text distills (instructions, not facts)", async () => {
+        // exact shape observed 2026-12-04 from thin agentflow worktree sessions
+        const meta = (async () => new Response(JSON.stringify({ choices: [{ message: { content: "Session completed in p1 on 2026-12-04., branch=tf/P1 Key activities, decisions, and outcomes should be stored as separate entries using memory_store." } }] }), { status: 200 })) as unknown as typeof fetch;
+        expect(await distillSession(longTranscript, "p1", cfg, meta)).toBeNull();
+        expect(isInformativeDistill("Fixed the CI flake: race in test setup, added explicit barrier.")).toBe(true);
+        expect(isInformativeDistill("No notable activities, decisions or outcomes. Should be stored as separate entries.")).toBe(false);
     });
 });
