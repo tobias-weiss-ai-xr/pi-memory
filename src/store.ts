@@ -40,8 +40,9 @@ export interface MemoryEntry {
   due?: string;                // ISO 8601: prospective memory — when this becomes actionable
   tier?: string;               // memory tier: session, episodic, long-term
   tier_timestamp?: string;     // when promoted to current tier
-  access_count?: number;       // number of times accessed
+  access_count?: number;       // number of times surfaced (retrieved/injected)
   last_accessed?: string;      // ISO 8601 timestamp
+  used_count?: number;         // number of times genuinely USED (looked up or updated by id)
   pinned?: boolean;            // always injected into context (standing instruction)
 }
 
@@ -134,6 +135,76 @@ export function recordAccess(id: string): void {
 export function getAccessCount(id: string): number {
   ensureAccessLoaded();
   return accessCounts.get(id) || 0;
+}
+
+const usedCounts: Map<string, number> = new Map();
+
+function ensureUsageLoaded(): void {
+  if (usageLoaded) return;
+  usageLoaded = true;
+  try {
+    const usageFile = path.join(BASE_DIR, "usage-tracking.json");
+    if (fs.existsSync(usageFile)) {
+      for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(usageFile, "utf-8")))) {
+        usedCounts.set(k, v as number);
+      }
+    }
+  } catch { /* best effort */ }
+  try {
+    for (const e of load().entries) {
+      if (e.used_count && !usedCounts.has(e.id)) usedCounts.set(e.id, e.used_count);
+    }
+  } catch { /* best effort */ }
+}
+
+let usageLoaded = false;
+let usagePersistTimeout: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleUsagePersist(): void {
+  if (usagePersistTimeout) return;
+  usagePersistTimeout = setTimeout(() => {
+    try {
+      fs.writeFileSync(path.join(BASE_DIR, "usage-tracking.json"), JSON.stringify(Object.fromEntries(usedCounts)), "utf-8");
+    } catch { /* best effort */ }
+    usagePersistTimeout = null;
+  }, 1000);
+}
+
+/**
+ * Record that a surfaced memory was actually USED — the agent looked it up by
+ * id (memory_find) or updated/superseded it (memory_update). This is the
+ * surfaced-vs-used signal: access_count counts every retrieval hit, used_count
+ * only counts deliberate consumption. Feeds the importance-demotion rule
+ * (maintenance.demoteUnusedStars) and the usage stats in memory_stats.
+ */
+export function recordUsage(id: string): void {
+  ensureUsageLoaded();
+  usedCounts.set(id, (usedCounts.get(id) || 0) + 1);
+  if (cachedStore) {
+    const e = cachedStore.entries.find(x => x.id === id);
+    if (e) {
+      e.used_count = usedCounts.get(id);
+      markDirty(cachedStore, id);
+    }
+  }
+  auditEvent("use", { id, topic: cachedStore?.entries.find(x => x.id === id)?.topic });
+  scheduleUsagePersist();
+}
+
+export function getUsedCount(id: string): number {
+  ensureUsageLoaded();
+  return usedCounts.get(id) || 0;
+}
+
+/** Surfaced-vs-used counts over all entries (diagnostics / memory_stats). */
+export function getUsageStats(): { total: number; surfaced: number; used: number; usedRatio: number } {
+  const entries = (cachedStore ?? load()).entries;
+  let surfaced = 0, used = 0;
+  for (const e of entries) {
+    if ((e.access_count ?? getAccessCount(e.id)) > 0) surfaced++;
+    if ((e.used_count ?? getUsedCount(e.id)) > 0) used++;
+  }
+  return { total: entries.length, surfaced, used, usedRatio: surfaced > 0 ? used / surfaced : 0 };
 }
 
 /**

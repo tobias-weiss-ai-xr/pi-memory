@@ -136,3 +136,40 @@ export function compactStore(opts?: { budgetBytes?: number; force?: boolean }): 
   void getAuditPath();
   return result;
 }
+
+/**
+ * Importance decay by evidence: entries with importance >= 4 that have never
+ * been USED (no deliberate consumption by id) and are older than `minAgeDays`
+ * lose one star (floor 3). This keeps the importance axis discriminative
+ * without deleting content — a surfaced-but-never-used star is a prior, not a
+ * fact, and it should shrink with lack of evidence. Re-applied daily by
+ * scripts/curate.ts. Pinned entries are exempt (standing instructions).
+ *
+ * `perRunCap` bounds the first live run: the pre-instrumentation backlog has no
+ * used_count history, so an uncapped pass would demote ~660 entries at once and
+ * collapse the ranking in a single day. The cap keeps it a trickle (20/day);
+ * pass 0 for a one-off catch-up.
+ *
+ * @returns number of demoted entries
+ */
+export function demoteUnusedStars(minAgeDays = 30, perRunCap = 20): number {
+  const cutoff = Date.now() - minAgeDays * 24 * 60 * 60 * 1000;
+  let demoted = 0;
+  for (const e of compactStoreEntries()) {
+    if (demoted >= perRunCap) break;
+    if (
+      (e.importance ?? 0) >= 4 &&
+      !e.pinned &&
+      !e.superseded_by &&
+      new Date(e.timestamp).getTime() < cutoff &&
+      (e.used_count ?? 0) === 0
+    ) {
+      e.importance = Math.max(3, e.importance - 1);
+      demoted++;
+    }
+  }
+  if (demoted > 0) {
+    auditEventExternal("demote-unused", { topic: `${demoted} entries -1 star (no usage evidence)`, project: "*" });
+  }
+  return demoted;
+}

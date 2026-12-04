@@ -21,6 +21,8 @@ import {
   searchMemories,
   getMemoriesByProject,
   getRecentMemories,
+  getUsageStats,
+  recordUsage,
   getStats,
   getStorePath,
   getPromptDir,
@@ -331,6 +333,14 @@ export default function (pi: ExtensionAPI) {
         lines.push(``, `Top tags: ${stats.topTags.join(", ")}`);
       }
 
+      const usage = getUsageStats();
+      if (usage.total > 0) {
+        lines.push(
+          ``,
+          `Usage: ${usage.used}/${usage.surfaced} surfaced memories were ever used (${(usage.usedRatio * 100).toFixed(0)}%)`,
+        );
+      }
+
       return textResult(lines.join("\n"));
     },
   });
@@ -362,6 +372,9 @@ export default function (pi: ExtensionAPI) {
       if (params.importance) updates.importance = Math.min(5, Math.max(1, params.importance));
       if (params.tags) updates.tags = params.tags.split(",").map(t => t.trim()).filter(Boolean);
       if (params.pinned !== undefined) updates.pinned = params.pinned;
+
+      // Updating by id = deliberate consumption → counts as usage
+      recordUsage(params.id);
 
       if (params.supersede) {
         const sup = supersedeMemory(params.id, updates);
@@ -486,6 +499,8 @@ export default function (pi: ExtensionAPI) {
       if (!found) {
         return textResult(`Memory ${params.id} not found.`);
       }
+      // Looking up by id = deliberate consumption → counts as usage
+      recordUsage(params.id);
       const formatted = formatMemory(found, relevanceScore(found));
       return textResult(`Found memory ${params.id}:\n\n${formatted}`);
     },
@@ -505,6 +520,13 @@ export default function (pi: ExtensionAPI) {
           `Latest: ${getRecentMemories(3).map(m => `[${m.category}] ${m.topic}`).join(" | ")}`,
           `Storage: ${getStorePath()}`,
         ].join("\n");
+        const usage = getUsageStats();
+        if (usage.total > 0 && ctx.hasUI) {
+          ctx.ui.notify(
+            `Usage: ${usage.used}/${usage.surfaced} surfaced memories were ever used (${(usage.usedRatio * 100).toFixed(0)}%)`,
+            "info",
+          );
+        }
         if (ctx.hasUI) ctx.ui.notify(msg, "info");
       } else if (parts.startsWith("search ")) {
         const query = parts.slice(7);

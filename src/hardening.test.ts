@@ -31,6 +31,9 @@ const {
   recordAccess,
   getAccessCount,
   getLastAccessed,
+  recordUsage,
+  getUsedCount,
+  getUsageStats,
   scanSuspicious,
   getAuditPath,
   getBackupDir,
@@ -398,6 +401,66 @@ describe("rank-bounded context fill", () => {
     }
     const ctx = getContextMemories("legacy", 8);
     expect(ctx.length).toBe(4);
+  });
+});
+
+// ── usage signal (surfaced vs used) ────────────────────────────────────────
+
+describe("recordUsage", () => {
+  it("counts deliberate consumption separately from surface access", () => {
+    const r = storeMemory({ category: "insight", topic: "usage tracked", content: "c", importance: 4 });
+    flush();
+    const id = r.entry.id;
+    expect(getAccessCount(id)).toBe(0);
+    expect(getUsedCount(id)).toBe(0);
+    recordUsage(id);
+    recordUsage(id);
+    expect(getUsedCount(id)).toBe(2);
+    const u = getUsageStats();
+    expect(u.total).toBe(1);
+    expect(u.used).toBe(1);
+  });
+});
+
+// ── maintenance: demote unused stars (importance decay by evidence) ──────────
+
+describe("demoteUnusedStars", () => {
+  it("demotes old never-used ★4, spares used/pinned/recent ones", () => {
+    storeMemory({ category: "insight", topic: "demote me", content: "c", importance: 4 });
+    storeMemory({ category: "insight", topic: "keep used", content: "c", importance: 4 });
+    storeMemory({ category: "insight", topic: "keep pinned", content: "c", importance: 4 });
+    storeMemory({ category: "insight", topic: "keep recent", content: "c", importance: 5 });
+    flush();
+    // compactStoreEntries() returns the LIVE array — age three of them 60 days in place
+    const entries = store.compactStoreEntries();
+    const old = new Date(Date.now() - 60 * 24 * 3600 * 1000).toISOString();
+    for (const e of entries) if (e.topic !== "keep recent") e.timestamp = old;
+    const byTopic = (t: string) => entries.find((x) => x.topic === t)!.id;
+    recordUsage(byTopic("keep used"));
+    store.updateMemory(byTopic("keep pinned"), { pinned: true });
+
+    const demoted = maintenance.demoteUnusedStars(30);
+    expect(demoted).toBe(1);
+    // nothing left to demote → idempotent
+    expect(maintenance.demoteUnusedStars(30)).toBe(0);
+    const reloaded = store.compactStoreEntries();
+    expect(reloaded.find((x) => x.topic === "demote me")!.importance).toBe(3);
+    expect(reloaded.find((x) => x.topic === "keep used")!.importance).toBe(4);
+    expect(reloaded.find((x) => x.topic === "keep pinned")!.importance).toBe(4);
+    expect(reloaded.find((x) => x.topic === "keep recent")!.importance).toBe(5);
+  });
+
+  it("caps per-run demotions (perRunCap) so the first live run trickles, not collapses", () => {
+    const old = new Date(Date.now() - 60 * 24 * 3600 * 1000).toISOString();
+    for (let i = 0; i < 50; i++) {
+      storeMemory({ category: "insight", topic: `cap old ${i}`, content: "c", importance: 4 });
+    }
+    flush();
+    for (const e of store.compactStoreEntries()) e.timestamp = old;
+    expect(maintenance.demoteUnusedStars(30, 20)).toBe(20);
+    expect(maintenance.demoteUnusedStars(30, 20)).toBe(20); // cap again
+    expect(maintenance.demoteUnusedStars(30, 20)).toBe(10); // remainder
+    expect(maintenance.demoteUnusedStars(30, 20)).toBe(0);  // idempotent
   });
 });
 

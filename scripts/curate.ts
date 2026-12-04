@@ -8,9 +8,10 @@
  *
  * Order matters:
  *   1. prune   — importance < 3 older than TTL (backs up first)        [store.ts]
- *   2. compact — only when the store exceeds its byte budget           [maintenance.ts]
- *   3. promote — importance >= 5 → Graphiti, marked tier=long-term     [tiered.ts]
- *   4. flush   — the store defers writes; a cron process must flush    [store.ts]
+ *   2. demote  — old never-USED entries with importance >= 4 lose a star [maintenance.ts]
+ *   3. compact — only when the store exceeds its trigger fraction of budget [maintenance.ts]
+ *   4. promote — importance >= 5 → Graphiti, marked tier=long-term     [tiered.ts]
+ *   5. flush   — the store defers writes; a cron process must flush    [store.ts]
  *
  * Idempotency: promotion sets `tier: "long-term"` on the entry, so a daily
  * run re-pushes nothing. The external-edit rebase in flush() keeps a live pi
@@ -29,7 +30,7 @@ import {
   compactStoreEntries, flush, getStats, pruneOldMemories, updateMemory, isActive,
   type MemoryEntry,
 } from "../src/store";
-import { compactStore } from "../src/maintenance";
+import { compactStore, demoteUnusedStars } from "../src/maintenance";
 import { GraphitiClient, DEFAULT_RULES } from "../src/tiered";
 
 const DRY = process.argv.includes("--dry-run") || process.env.PI_MEMORY_CURATE_DRY === "1";
@@ -60,7 +61,14 @@ function main(): void {
   }
   console.log(`[curate] pruned: ${pruned}`);
 
-  // 2 ── compact when over budget (summarize-only unless PI_MEMORY_COMPACTION_DELETE=1)
+  // 2 ── importance decay by evidence: old, never-used ★4+ lose a star
+  let demoted = 0;
+  if (!DRY) {
+    demoted = demoteUnusedStars(30);
+  }
+  console.log(`[curate] demoted: ${demoted}`);
+
+  // 3 ── compact when over trigger (summarize-only unless PI_MEMORY_COMPACTION_DELETE=1)
   let compacted = "skipped";
   if (!DRY) {
     const r = compactStore();
@@ -70,7 +78,7 @@ function main(): void {
   }
   console.log(`[curate] compact: ${compacted}`);
 
-  // 3 ── promote ★5 (default rule: episodic_to_longterm_importance_threshold) to Graphiti
+  // 4 ── promote ★5 (default rule: episodic_to_longterm_importance_threshold) to Graphiti
   const entries = loadRaw().filter(isActive);
   // keyed on `timestamp` (updateMemory stamps it at promotion time); tier_timestamp is not persisted by every writer
   const reopen = resendAfter ? entries.filter(e => e.tier === "long-term" && e.timestamp >= resendAfter) : [];
@@ -112,7 +120,7 @@ function main(): void {
     }
   }
 
-  // 4 ── the store defers writes; a short-lived cron process must flush or lose them
+  // 5 ── the store defers writes; a short-lived cron process must flush or lose them
   if (!DRY) flush();
   console.log(`[curate] done: ${getStats().total} entries`);
 }
