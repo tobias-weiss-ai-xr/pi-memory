@@ -23,6 +23,7 @@ import {
   getRecentMemories,
   getUsageStats,
   recordUsage,
+  findMemoryById,
   getStats,
   getStorePath,
   getPromptDir,
@@ -497,9 +498,9 @@ export default function (pi: ExtensionAPI) {
       _up: AgentToolUpdateCallback<any> | undefined,
       _ctx: ExtensionContext,
     ): Promise<AgentToolResult<any>> {
-      // Search all entries for the ID
-      const all = searchMemories("", 99999);
-      const found = all.find(e => e.id === params.id);
+      // Direct id lookup — searchMemories would record access on the whole
+      // result set and score the store for no reason.
+      const found = findMemoryById(params.id);
       if (!found) {
         return textResult(`Memory ${params.id} not found.`);
       }

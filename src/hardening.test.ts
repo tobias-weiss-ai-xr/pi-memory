@@ -13,7 +13,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 
 const TEST_DIR = path.join(os.tmpdir(), `pi-memory-hardening-${process.pid}-${Date.now()}`);
 process.env.PI_MEMORY_STORE_DIR = TEST_DIR;
@@ -420,6 +420,17 @@ describe("recordUsage", () => {
     expect(u.total).toBe(1);
     expect(u.used).toBe(1);
   });
+
+  it("findMemoryById is silent: no access, no usage side effects", () => {
+    const r = storeMemory({ category: "insight", topic: "silent lookup", content: "c" });
+    flush();
+    const id = r.entry.id;
+    const found = (store as any).findMemoryById(id);
+    expect(found.id).toBe(id);
+    expect(getAccessCount(id)).toBe(0); // not a retrieval hit
+    expect(getUsedCount(id)).toBe(0);   // caller records usage explicitly
+    expect((store as any).findMemoryById("mem_nope")).toBeNull();
+  });
 });
 
 // ── maintenance: demote unused stars (importance decay by evidence) ──────────
@@ -511,5 +522,91 @@ describe("compactStore", () => {
       e.topic.startsWith("bulk") && e.content.length < single.length && e.content.endsWith("[…]")
     );
     expect(anySummarized).toBe(true);
+  });
+});
+
+// ── privacy domains: home vs university ────────────────────────────────────
+
+describe("privacy domains", () => {
+  const { getDomain, findPrivateSignal, storeMemory: sm, compactStoreEntries: cse } = store as any;
+
+  afterAll(() => {
+    setEnv();
+    (store as any)._resetPrivacyCache();
+  });
+
+  function setEnv(domain?: string, markers?: string) {
+    if (domain) process.env.PI_MEMORY_DOMAIN = domain; else delete process.env.PI_MEMORY_DOMAIN;
+    if (markers !== undefined) process.env.PI_MEMORY_PRIVATE_MARKERS = markers; else delete process.env.PI_MEMORY_PRIVATE_MARKERS;
+    (store as any)._resetPrivacyCache();
+  }
+
+  it("findPrivateSignal flags home infra, passes uni-neutral text", () => {
+    expect(findPrivateSignal("vhrz2392 litellm gateway is down")).not.toBeNull();
+    expect(findPrivateSignal("deployed to 192.168.42.42 (legion) ")).not.toBeNull();
+    expect(findPrivateSignal("tobias-weiss.org site updated")).not.toBeNull();
+    expect(findPrivateSignal("K3s cluster: Pod has TCP egress 443 only, feeds unreachable")).toBeNull();
+  });
+
+  it("uni domain rejects private-signal writes, home domain accepts them", () => {
+    setEnv("uni");
+    const r = sm({ category: "pattern", topic: "home fleet ssh", content: "vhrz2392 uses ansible user weissto", importance: 4 });
+    expect(r.rejected).toContain("private-signal");
+    expect(cse().some((e: any) => e.topic === "home fleet ssh")).toBe(false);
+
+    setEnv("private");
+    const ok = sm({ category: "pattern", topic: "home fleet ssh 2", content: "vhrz2392 uses ansible user weissto", importance: 4 });
+    expect(ok.rejected).toBeUndefined();
+    expect(cse().some((e: any) => e.topic === "home fleet ssh 2")).toBe(true);
+
+    // uni domain accepts clean content
+    setEnv("uni");
+    const clean = sm({ category: "pattern", topic: "k8s egress rule", content: "Pods may only egress TCP 443", importance: 4 });
+    expect(clean.rejected).toBeUndefined();
+    setEnv();
+  });
+
+  it("PI_MEMORY_PRIVATE_MARKERS extends the gate", () => {
+    setEnv("uni", "supersecretproj|homefleet");
+    const r = sm({ category: "pattern", topic: "secret proj", content: "working on homefleet setup", importance: 3 });
+    expect(r.rejected).toContain("private-signal");
+    setEnv();
+  });
+});
+
+// ── audit-chain integrity: supersede links must survive update & delete ─────
+
+describe("supersede-link integrity", () => {
+  it("updateMemory cannot corrupt supersede audit fields", () => {
+    // The live store had 42 orphaned supersede links — audit-trail corruption
+    // from partial updates writing arbitrary fields by id.
+    const old = storeMemory({ category: "decision", topic: "link corrupt old", content: "a" });
+    const sup = store.supersedeMemory(old.entry.id, { content: "b" })!;
+    // A caller passing stale/rogue link fields must not overwrite them
+    const updated = store.updateMemory(sup.replacement.id, {
+      superseded_by: "mem_rogue_target",
+      supersedes: "mem_rogue_source",
+    } as any);
+    expect(updated!.superseded_by).toBeUndefined();
+    expect(updated!.supersedes).toBe(old.entry.id);
+    const staleAfter = store.compactStoreEntries().find(e => e.id === old.entry.id)!;
+    expect(staleAfter.superseded_by).toBe(sup.replacement.id);
+  });
+
+  it("deleteMemory severs dangling supersede links to the deleted entry", () => {
+    const old = storeMemory({ category: "decision", topic: "link del old", content: "a" });
+    const sup = store.supersedeMemory(old.entry.id, { content: "b" })!;
+    expect(store.deleteMemory(sup.replacement.id)).toBe(true);
+    const staleAfter = store.compactStoreEntries().find(e => e.id === old.entry.id)!;
+    // old entry now references a deleted id — must have been un-superseded
+    expect(staleAfter.superseded_by).toBeUndefined();
+  });
+
+  it("deleteMemory on the stale end keeps the replacement's supersedes valid", () => {
+    const old = storeMemory({ category: "decision", topic: "link del2 old", content: "a" });
+    const sup = store.supersedeMemory(old.entry.id, { content: "b" })!;
+    expect(store.deleteMemory(old.entry.id)).toBe(true);
+    const repl = store.compactStoreEntries().find(e => e.id === sup.replacement.id)!;
+    expect(repl.supersedes).toBeUndefined(); // points at a deleted entry → clear
   });
 });

@@ -19,6 +19,73 @@ import * as os from "node:os";
 
 export type MemoryCategory = "insight" | "pattern" | "decision" | "warning" | "todo" | "session";
 
+// ─── Privacy domains: home (private) vs university (uni) ─────────────────
+// Two physical stores, one codebase: each machine's ~/.pi/agent/memory is its
+// own domain, detected from the hostname so no per-host config is needed.
+// Env overrides: PI_MEMORY_DOMAIN=private|uni (force), PI_MEMORY_UNI_PATTERN
+// (regex, matches hostname = university host).
+
+const DEFAULT_UNI_PATTERN = /(^|\.)((vhrz|clrz|hrz|vhrz2392|uni-marburg|hz-|hrz-)\w*|\w*\.hz\.uni-marburg\.de)$/i;
+
+let cachedDomain: "private" | "uni" | null = null;
+let cachedMarkers: RegExp[] | null = null;
+
+/** Test hook: clear the cached domain + marker overrides. */
+export function _resetPrivacyCache(): void {
+  cachedDomain = null;
+  cachedMarkers = null;
+}
+
+export function getDomain(): "private" | "uni" {
+  if (cachedDomain) return cachedDomain;
+  const forced = process.env.PI_MEMORY_DOMAIN;
+  if (forced === "private" || forced === "uni") {
+    cachedDomain = forced;
+    return forced;
+  }
+  let hostname = "";
+  try { hostname = require("node:os").hostname().toLowerCase(); } catch { /* ignore */ }
+  const pattern = process.env.PI_MEMORY_UNI_PATTERN
+    ? new RegExp(process.env.PI_MEMORY_UNI_PATTERN, "i")
+    : DEFAULT_UNI_PATTERN;
+  cachedDomain = pattern.test(hostname) ? "uni" : "private";
+  return cachedDomain;
+}
+
+// Private-signal markers: content matching these must NOT land in a university
+// store — home-infrastructure details, personal domains/addresses, personal
+// cloud/mail. Deliberately narrow (a few dozen regexes, not a DLP engine);
+// rejection names the marker so the agent can store a sanitized version
+// instead. Override/extend with PI_MEMORY_PRIVATE_MARKERS (pipe-separated regexes).
+const DEFAULT_PRIVATE_MARKERS = [
+  /vhrz\d{4}|clrz\d{2,4}\b/i,            // home fleet hostnames
+  /192\.168\.42\.\d{1,3}\b/i,            // home LAN (legion etc.)
+  /tobias-weiss\.org|weissto(_local)?\b/i, // personal domain + usernames
+  /hessenbox|next\.hessenbox|openedusuite\.graphwiz/i, // personal cloud/hosts
+  /\bmailcow\b|\brspamd\b|\bstalwart\b/i, // personal mail stack
+  /\b1blu\b|\bnextcloud\/zsys\b/i,        // personal infra
+  /\bsnip[e]it\b|\b1password\b|password.{0,20}(?:tobias|weissto)/i, // personal tooling
+];
+
+function privateMarkers(): RegExp[] {
+  if (cachedMarkers) return cachedMarkers;
+  cachedMarkers = process.env.PI_MEMORY_PRIVATE_MARKERS
+    ? process.env.PI_MEMORY_PRIVATE_MARKERS.split("|").filter(Boolean).map(s => new RegExp(s, "i"))
+    : DEFAULT_PRIVATE_MARKERS;
+  return cachedMarkers;
+}
+
+/**
+ * Privacy gate: returns the first private-signal marker found in the text,
+ * or null when clean. Callers on the "uni" domain should refuse the write
+ * (the same fact is welcome in a "private" store).
+ */
+export function findPrivateSignal(text: string): RegExp | null {
+  if (!text) return null;
+  for (const re of privateMarkers()) if (re.test(text)) return re;
+  return null;
+}
+
 export interface MemoryEntry {
   id: string;
   category: MemoryCategory;
@@ -28,6 +95,7 @@ export interface MemoryEntry {
   content: string;             // the actual memory
   tags: string[];              // freeform tags for search
   sessionId?: string;          // pi session ID if available
+  domain?: "private" | "uni";  // which memory tier this entry lives in (hostname-detected, env-overridable)
   filePaths?: string[];        // related source files
   importance: number;          // 1-5, 5 = most important
   suspicious?: boolean;        // flagged by injection heuristics (poisoning hardening)
@@ -535,6 +603,25 @@ export function storeMemory(
   // Canonical project id: always lowercase (see detectProject)
   const project = (entry.project || detectProject(entry.cwd)).toLowerCase();
 
+  // Privacy gate: university stores must not receive home-infrastructure
+  // details. Reject early (before dedup/merge) and name the marker so the
+  // caller can store a sanitized version. Home stores are unaffected.
+  if (getDomain() === "uni") {
+    const marker = findPrivateSignal(`${entry.topic}\n${entry.content ?? ""}`);
+    if (marker) {
+      auditEvent("reject", { topic: entry.topic, project, category: entry.category }, {
+        reason: "privacy-private-signal",
+        marker: marker.source,
+        domain: "uni",
+        sessionId,
+      });
+      return {
+        entry: { ...entry, id: "<rejected>", timestamp: new Date().toISOString(), project, tags: [], importance } as MemoryEntry,
+        updated: false,
+        rejected: `private-signal: content matches ${marker.source} — this host is a university store; keep home-infrastructure details in the private memory`,
+      };
+    }
+  }
   // Check for duplicate by topic + project + category. Dedup applies across
   // AND within sessions: a repeated topic+category is an update intent, and
   // unbounded same-session writes previously enabled importance-flooding.
@@ -1284,20 +1371,52 @@ export function deleteMemory(id: string): boolean {
   store.entries.splice(idx, 1);
   localDeletes.add(id);
   localEdits.delete(id);
+  // Sever the supersede chain at the deleted node: other entries still
+  // pointing at it would become orphaned audit links (42 observed in the
+  // live store). The stale end un-supersedes (its replacement is gone,
+  // it becomes active again — the honest state); the replacement's
+  // `supersedes` is cleared.
+  for (const e of store.entries) {
+    if (e.superseded_by === id) {
+      delete e.superseded_by;
+      delete e.superseded_at;
+    }
+    if (e.supersedes === id) delete e.supersedes;
+  }
   markDirty(store);
   return true;
 }
 
 /**
+ * Find a single entry by id WITHOUT retrieval side effects.
+ * searchMemories() records access for every hit — using it as an id lookup
+ * would falsely inflate access_count (and the empty-query path scores the
+ * whole store). memory_find must be silent; usage is recorded by the caller
+ * via recordUsage instead.
+ */
+export function findMemoryById(id: string): MemoryEntry | null {
+  const store = load();
+  return store.entries.find(e => e.id === id) ?? null;
+}
+
+/**
  * Update an existing memory entry (partial update by ID).
+ * Supersede-chain fields (superseded_by / superseded_at / supersedes) are
+ * PROTECTED: they form the audit chain and may only be written by
+ * supersedeMemory/deleteMemory. A caller passing them by id would
+ * corrupt the chain (42 orphan links observed in the live store).
  */
 export function updateMemory(id: string, updates: Partial<Omit<MemoryEntry, "id" | "timestamp" | "project">>): MemoryEntry | null {
   const store = load();
   const idx = store.entries.findIndex(e => e.id === id);
   if (idx === -1) return null;
+  const safeUpdates = { ...updates } as Record<string, unknown>;
+  delete safeUpdates.superseded_by;
+  delete safeUpdates.superseded_at;
+  delete safeUpdates.supersedes;
   store.entries[idx] = {
     ...store.entries[idx],
-    ...updates,
+    ...safeUpdates,
     timestamp: new Date().toISOString(),
     tags: updates.tags || store.entries[idx].tags,
   };
