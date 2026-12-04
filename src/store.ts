@@ -25,7 +25,7 @@ export type MemoryCategory = "insight" | "pattern" | "decision" | "warning" | "t
 // Env overrides: PI_MEMORY_DOMAIN=private|uni (force), PI_MEMORY_UNI_PATTERN
 // (regex, matches hostname = university host).
 
-const DEFAULT_UNI_PATTERN = /(^|\.)((vhrz|clrz|hrz|vhrz2392|uni-marburg|hz-|hrz-)\w*|\w*\.hz\.uni-marburg\.de)$/i;
+const DEFAULT_UNI_PATTERN = /^(vhrz|clrz|hrz|hz-|uni-marburg)/i;
 
 let cachedDomain: "private" | "uni" | null = null;
 let cachedMarkers: RegExp[] | null = null;
@@ -44,12 +44,23 @@ export function getDomain(): "private" | "uni" {
     return forced;
   }
   let hostname = "";
-  try { hostname = require("node:os").hostname().toLowerCase(); } catch { /* ignore */ }
+  try { hostname = os.hostname().toLowerCase(); } catch { /* ignore */ }
   const pattern = process.env.PI_MEMORY_UNI_PATTERN
     ? new RegExp(process.env.PI_MEMORY_UNI_PATTERN, "i")
-    : DEFAULT_UNI_PATTERN;
-  cachedDomain = pattern.test(hostname) ? "uni" : "private";
+    : undefined;
+  cachedDomain = resolveDomain(hostname, pattern);
   return cachedDomain;
+}
+
+/** Pure hostname→domain resolution (tested; getDomain wraps it with caching).
+ * University when the host ends in uni-marburg.de, or any DNS label starts
+ * with a uni prefix (vhrz2392, clrz14-07, hz-…, node-01.hz.uni-marburg.de). */
+export function resolveDomain(hostname: string, pattern?: RegExp): "private" | "uni" {
+  const h = hostname.toLowerCase().replace(/\.$/, "");
+  if (!h) return "private";
+  if (h === "uni-marburg.de" || h.endsWith(".uni-marburg.de")) return "uni";
+  const re = pattern ?? DEFAULT_UNI_PATTERN;
+  return h.split(".").some((label) => re.test(label)) ? "uni" : "private";
 }
 
 // Private-signal markers: content matching these must NOT land in a university

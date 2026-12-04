@@ -541,6 +541,15 @@ describe("privacy domains", () => {
     (store as any)._resetPrivacyCache();
   }
 
+  it("hostname resolution: uni fleet hosts → uni, everything else → private", () => {
+    const resolve = (store as any).resolveDomain;
+    expect(resolve("vhrz2392")).toBe("uni");
+    expect(resolve("clrz14-07")).toBe("uni");
+    expect(resolve("node-01.hz.uni-marburg.de")).toBe("uni");
+    expect(resolve("weissto-local")).toBe("private");
+    expect(resolve("legion")).toBe("private");
+  });
+
   it("findPrivateSignal flags home infra, passes uni-neutral text", () => {
     expect(findPrivateSignal("vhrz2392 litellm gateway is down")).not.toBeNull();
     expect(findPrivateSignal("deployed to 192.168.42.42 (legion) ")).not.toBeNull();
