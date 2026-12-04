@@ -75,8 +75,11 @@ const DEFAULT_PRIVATE_MARKERS = [
   /hessenbox|next\.hessenbox|openedusuite\.graphwiz/i, // personal cloud/hosts
   /\bmailcow\b|\brspamd\b|\bstalwart\b/i, // personal mail stack
   /\b1blu\b|\bnextcloud\/zsys\b/i,        // personal infra
-  /\bsnip[e]it\b|\b1password\b|password.{0,20}(?:tobias|weissto)/i, // personal tooling
+  /\b1password\b|\blegion\b/i,            // personal tooling + home LLM node
 ];
+// NOTE: Snipe-IT is intentionally NOT a marker — it runs inside the
+// university openEduSuite platform (r6 integration), so uni memories about
+// it are legitimate.
 
 function privateMarkers(): RegExp[] {
   if (cachedMarkers) return cachedMarkers;
@@ -737,6 +740,7 @@ export function storeMemory(
     sessionId,
     importance,
     tags: entry.tags || [],
+    domain: getDomain(), // stamped, never caller-supplied (see spread above)
     ...(suspicionReasons.length > 0 ? { suspicious: true, suspicionReasons } : {}),
     // Prospective memory: due normalized to ISO 8601, dropped if unparseable
     due: normalizeDue((entry as { due?: string }).due),
@@ -1425,6 +1429,7 @@ export function updateMemory(id: string, updates: Partial<Omit<MemoryEntry, "id"
   delete safeUpdates.superseded_by;
   delete safeUpdates.superseded_at;
   delete safeUpdates.supersedes;
+  delete safeUpdates.domain; // stamped at store time, not editable
   store.entries[idx] = {
     ...store.entries[idx],
     ...safeUpdates,
@@ -1513,6 +1518,20 @@ export function supersedeMemory(
 
   const now = new Date().toISOString();
   const project = (replacement.project || old.project).toLowerCase();
+  // Privacy gate covers supersede too: a replacement must be storable on
+  // this domain, or the marker check in storeMemory would be bypassed.
+  if (getDomain() === "uni") {
+    const marker = findPrivateSignal(`${replacement.topic ?? old.topic}\n${replacement.content ?? old.content}`);
+    if (marker) {
+      auditEvent("reject", { topic: replacement.topic ?? old.topic, project, category: old.category }, {
+        reason: "privacy-private-signal",
+        marker: marker.source,
+        domain: "uni",
+        path: "supersede",
+      });
+      return null;
+    }
+  }
   const suspicionReasons = scanSuspicious(replacement.content || "");
 
   const newEntry: MemoryEntry = {
@@ -1528,6 +1547,7 @@ export function supersedeMemory(
     ...(replacement.valid_until ? { valid_until: replacement.valid_until } : {}),
     due: normalizeDue(replacement.due),
     supersedes: old.id,
+    domain: getDomain(),
     ...(suspicionReasons.length > 0 ? { suspicious: true, suspicionReasons } : {}),
   };
 
@@ -1562,12 +1582,29 @@ export function importMemories(json: string, merge = true): number {
   const existingIds = new Set(store.entries.map(e => e.id));
 
   if (merge) {
-    // Only add entries whose IDs don't already exist
+    // Only add entries whose IDs don't already exist. Domain filter:
+    // entries stamped with a FOREIGN domain (e.g. a home export imported
+    // onto a uni host) are dropped — they may carry private-signal content
+    // that pre-dates the marker gate. Legacy entries without a domain are
+    // accepted (they predate the split and are the bulk of existing stores).
+    const here = getDomain();
+    let droppedForeign = 0;
+    const droppedTopics: string[] = [];
     for (const e of imported.entries) {
-      if (!existingIds.has(e.id)) {
-        store.entries.push(e);
-        existingIds.add(e.id);
+      if (existingIds.has(e.id)) continue;
+      // foreign-domain entries (home export on a uni host) are dropped
+      if (e.domain !== undefined && e.domain !== here) {
+        droppedForeign++;
+        if (droppedTopics.length < 5) droppedTopics.push(e.topic);
+        continue;
       }
+      store.entries.push(e);
+      existingIds.add(e.id);
+    }
+    if (droppedForeign > 0) {
+      auditEvent("import-filter", { topic: `${droppedForeign} foreign-domain (${here}) entries dropped`, project: "*" }, {
+        reason: "domain-mismatch", here, droppedForeign, droppedTopics,
+      });
     }
   } else {
     // Replace entire store

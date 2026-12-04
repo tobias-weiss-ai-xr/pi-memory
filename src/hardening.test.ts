@@ -528,7 +528,7 @@ describe("compactStore", () => {
 // ── privacy domains: home vs university ────────────────────────────────────
 
 describe("privacy domains", () => {
-  const { getDomain, findPrivateSignal, storeMemory: sm, compactStoreEntries: cse } = store as any;
+  const { getDomain, findPrivateSignal, storeMemory: sm, compactStoreEntries: cse, importMemories: sm_import } = store as any;
 
   afterAll(() => {
     setEnv();
@@ -555,6 +555,10 @@ describe("privacy domains", () => {
     expect(findPrivateSignal("deployed to 192.168.42.42 (legion) ")).not.toBeNull();
     expect(findPrivateSignal("tobias-weiss.org site updated")).not.toBeNull();
     expect(findPrivateSignal("K3s cluster: Pod has TCP egress 443 only, feeds unreachable")).toBeNull();
+    // Snipe-IT runs INSIDE the university platform — a uni memory about it is
+    // legitimate (it was a false-positive marker before 2026-12-04).
+    expect(findPrivateSignal("Snipe-IT SAML SSO integration live on the platform")).toBeNull();
+    expect(findPrivateSignal("legion node wedged, needs vllm restart")).not.toBeNull();
   });
 
   it("uni domain rejects private-signal writes, home domain accepts them", () => {
@@ -579,6 +583,32 @@ describe("privacy domains", () => {
     setEnv("uni", "supersecretproj|homefleet");
     const r = sm({ category: "pattern", topic: "secret proj", content: "working on homefleet setup", importance: 3 });
     expect(r.rejected).toContain("private-signal");
+    setEnv();
+  });
+
+  it("stamps the domain on new entries", () => {
+    setEnv("uni");
+    const r = sm({ category: "insight", topic: "domain stamped", content: "clean fact", importance: 3 });
+    expect(r.entry.domain).toBe("uni");
+    setEnv();
+  });
+
+  it("import filters out other-domain entries (export leakage guard)", () => {
+    setEnv("uni");
+    const foreign = JSON.stringify({ entries: [
+      { id: "mem_foreign1", category: "insight", timestamp: new Date().toISOString(), project: "x",
+        topic: "home detail", content: "vhrz2392 internals", tags: [], importance: 3, domain: "private" },
+      { id: "mem_foreign2", category: "insight", timestamp: new Date().toISOString(), project: "x",
+        topic: "uni detail", content: "clean uni fact", tags: [], importance: 3, domain: "uni" },
+      { id: "mem_foreign3", category: "insight", timestamp: new Date().toISOString(), project: "x",
+        topic: "legacy entry no domain", content: "from before domains existed", tags: [], importance: 3 },
+    ]});
+    const n = sm_import(foreign, true);
+    // legacy (no domain) is treated as importable; private-domain is dropped
+    expect(n).toBe(2);
+    const ids = cse().map((e: any) => e.id);
+    expect(ids).toContain("mem_foreign2");
+    expect(ids).not.toContain("mem_foreign1");
     setEnv();
   });
 });
