@@ -52,6 +52,12 @@ function textResult(text: string): AgentToolResult<any> {
   return { content: [{ type: "text" as const, text }], details: {} };
 }
 
+// An export IS the store (personal knowledge) — never world-readable.
+function writePrivateExport(outPath: string, json: string): void {
+  const fd = fs.openSync(outPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, 0o600);
+  try { fs.writeSync(fd, json); } finally { fs.closeSync(fd); }
+}
+
 // ─── Extension ───────────────────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
@@ -447,7 +453,7 @@ export default function (pi: ExtensionAPI) {
     ): Promise<AgentToolResult<any>> {
       const json = exportMemories();
       const outPath = path.join(getStorePath(), "..", `pi-memory-export-${Date.now()}.json`);
-      fs.writeFileSync(outPath, json, "utf-8");
+      writePrivateExport(outPath, json);
       const stats = getStats();
       return textResult(`Exported ${stats.total} entries to ${outPath}`);
     },
@@ -543,7 +549,7 @@ export default function (pi: ExtensionAPI) {
       } else if (parts === "export") {
         const json = exportMemories();
         const outPath = path.join(getStorePath(), "..", `pi-memory-export-${Date.now()}.json`);
-        fs.writeFileSync(outPath, json, "utf-8");
+        writePrivateExport(outPath, json);
         if (ctx.hasUI) ctx.ui.notify(`\u{1F9E0} Exported to ${outPath}`, "info");
       } else if (parts === "prune") {
         const pruned = pruneOldMemories(90, 3);
