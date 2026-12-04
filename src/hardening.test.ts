@@ -412,6 +412,18 @@ describe("compactStore", () => {
     expect(r.kept).toBe(1);
   });
 
+  it("triggers at 50% of budget by default, not at overflow", () => {
+    // ~750 B per entry ⇒ 60 entries ≈ 23 KB (measured: 30 entries = 11.3 KB)
+    for (let i = 0; i < 60; i++) {
+      storeMemory({ category: "insight", topic: `trigger pad ${i}`, content: `x${i} `.repeat(150), importance: 3 });
+    }
+    flush();
+    // store (23K) ≤ trigger (128K/2 = 64K) → skipped
+    expect(maintenance.compactStore({ budgetBytes: 128 * 1024 }).skipped).toBe(true);
+    // store (23K) > trigger (40K/2 = 20K) but ≤ budget (40K) → compacts under 50% rule, wouldn't under overflow rule
+    expect(maintenance.compactStore({ budgetBytes: 40 * 1024 }).skipped).toBe(false);
+  });
+
   it("summarizes oversized low-value entries, never deletes by default, backs up first", () => {
     for (let i = 0; i < 20; i++) {
       storeMemory({

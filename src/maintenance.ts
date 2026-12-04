@@ -56,7 +56,23 @@ export interface CompactionResult {
 }
 
 /**
- * Compact the store if it exceeds its byte budget.
+ * Trigger threshold: compaction runs at 50% of the byte budget, not at overflow.
+ * A summarize-only pass costs nothing to run early, and waiting for the store to
+ * double to budget lets low-value entries accumulate unbounded (the 2026-12 audit
+ * found 416 never-recalled entries at 3.4 MB). Override with PI_MEMORY_COMPACT_AT_FRAC
+ * (0 < frac <= 1) to recover old overflow-only behavior.
+ */
+function triggerFraction(): number {
+  const env = process.env.PI_MEMORY_COMPACT_AT_FRAC;
+  if (env) {
+    const f = parseFloat(env);
+    if (isFinite(f) && f > 0 && f <= 1) return f;
+  }
+  return 0.5;
+}
+
+/**
+ * Compact the store if it exceeds its trigger fraction of the byte budget.
  * Greedy value/size retention: importance × access × recency (rate-distortion).
  */
 export function compactStore(opts?: { budgetBytes?: number; force?: boolean }): CompactionResult {
@@ -65,7 +81,8 @@ export function compactStore(opts?: { budgetBytes?: number; force?: boolean }): 
   const snapshot = compactStoreEntries();
   const storeBytes = Buffer.byteLength(JSON.stringify(snapshot), "utf-8");
 
-  const withinBudget = storeBytes <= budget;
+  const trigger = Math.floor(budget * triggerFraction());
+  const withinBudget = storeBytes <= trigger;
   if (withinBudget && !opts?.force) {
     return { skipped: true, storeBytes, budgetBytes: budget, kept: snapshot.length, summarized: 0, deleted: 0 };
   }
