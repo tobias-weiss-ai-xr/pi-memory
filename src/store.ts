@@ -109,6 +109,10 @@ export interface MemoryEntry {
   content: string;             // the actual memory
   tags: string[];              // freeform tags for search
   sessionId?: string;          // pi session ID if available
+  // Scent link: absolute path of the originating pi session JSONL. A curated
+  // memory is a lossy summary; sessionFile is the one hop back to the verbatim
+  // raw transcript (index-over-logs) so a reader can recover full context.
+  sessionFile?: string;
   domain?: "private" | "uni";  // which memory tier this entry lives in (hostname-detected, env-overridable)
   filePaths?: string[];        // related source files
   importance: number;          // 1-5, 5 = most important
@@ -515,6 +519,40 @@ function getSessionId(): string | undefined {
   return process.env.PI_SESSION_ID || undefined;
 }
 
+/**
+ * Resolve the absolute path of the pi session JSONL for a given session id —
+ * the "scent" that lets a curated memory point back to its verbatim transcript
+ * (index-over-logs: the summary is lossy, the raw log is the source of truth).
+ *
+ * pi lays files out as `<sessionsDir>/<cwd-with-dashes>/<startTime>_<sessionId>.jsonl`,
+ * so we honor PI_SESSIONS_DIR (default ~/.pi/agent/sessions), walk exactly one
+ * level of project subdirs, and match filenames ending in `_<sessionId>.jsonl`
+ * (the full uuid appears verbatim). Returns undefined when there is no session
+ * id or no matching file — never throws, so store paths stay safe. Plain fs so
+ * this stays Node-safe (no bun-only APIs).
+ */
+export function detectSessionFile(sessionId: string | undefined, sessionsDir?: string): string | undefined {
+  if (!sessionId) return undefined;
+  const dir = sessionsDir
+    || process.env.PI_SESSIONS_DIR
+    || path.join(os.homedir(), ".pi", "agent", "sessions");
+  const suffix = `_${sessionId}.jsonl`;
+  let subs: string[];
+  try { subs = fs.readdirSync(dir); } catch { return undefined; }
+  for (const sub of subs) {
+    const subPath = path.join(dir, sub);
+    let files: string[];
+    try {
+      if (!fs.statSync(subPath).isDirectory()) continue;
+      files = fs.readdirSync(subPath);
+    } catch { continue; }
+    for (const f of files) {
+      if (f.endsWith(suffix)) return path.resolve(subPath, f);
+    }
+  }
+  return undefined;
+}
+
 // ─── Public API ──────────────────────────────────────────────────────────────
 
 /**
@@ -623,6 +661,9 @@ export function storeMemory(
 ): StoreResult {
   const store = load();
   const sessionId = getSessionId();
+  // Scent: caller may pass an explicit sessionFile; otherwise resolve it from
+  // the env session id so the curated entry links back to its raw transcript.
+  const sessionFile = entry.sessionFile || detectSessionFile(sessionId);
   // Default importance by category (hardening: prevents undefined importance
   // from entering the store, which would turn relevanceScore into NaN)
   const importance = entry.importance ?? suggestedImportance(entry.category);
@@ -751,6 +792,7 @@ export function storeMemory(
     // must not reintroduce casing or clobber the env session
     project,
     sessionId,
+    sessionFile,
     importance,
     tags: entry.tags || [],
     domain: getDomain(), // stamped, never caller-supplied (see spread above)
