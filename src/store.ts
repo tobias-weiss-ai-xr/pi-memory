@@ -1736,7 +1736,16 @@ export function getMaxContextMemories(): number {
  * Write-time per-project flood guard (mem0-inspired pollution control):
  * max ACTIVE (non-superseded) entries per project. Once a project is over
  * cap, only importance >= 4 stores are accepted; merges (updates of existing
- * entries) are always exempt. Env: PI_MEMORY_MAX_PER_PROJECT (default 60).
+ * entries) are always exempt. Env: PI_MEMORY_MAX_PER_PROJECT (default 150).
+ *
+ * Default raised 60 -> 150 (2026-12-06): at 60 the cap was actively rejecting
+ * legitimate stores on the biggest projects (audit trail showed 47 project-quota
+ * rejects; ansible ran 115 active, opensme-compose ~100). The guard's job is to
+ * catch a pathological single-session flood, not to throttle a healthy project —
+ * 150 clears all observed offenders with headroom and still trips fast on a
+ * genuinely broken loop (200+ near-identical writes). Relevance ranking, the
+ * 50% compaction trigger, and demoteUnusedStars bound the "too many" case, so
+ * a larger active pool is safe.
  */
 export function getMaxPerProject(): number {
   const env = process.env.PI_MEMORY_MAX_PER_PROJECT;
@@ -1744,7 +1753,7 @@ export function getMaxPerProject(): number {
     const n = parseInt(env, 10);
     if (!isNaN(n) && n >= 1) return n;
   }
-  return 60;
+  return 150;
 }
 
 /**
