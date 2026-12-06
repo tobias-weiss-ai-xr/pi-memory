@@ -6,6 +6,7 @@
  *  - Auto-store a structured session bookmark at shutdown
  *  - Provide memory_search, memory_store, memory_stats tools
  *  - Provide memory_update, memory_delete, memory_export, memory_prune
+ *  - Provide session_search, session_read, session_list tools (FTS over pi session logs)
  *  - Populate session ID from PI_SESSION_ID env var
  *
  * Install:  pi install /path/to/pi-memory
@@ -46,6 +47,12 @@ import {
 } from "../src/store.js";
 import { compactStore } from "../src/maintenance.js";
 import { loadDistillConfig, extractTranscript, distillSession } from "../src/distill.js";
+import {
+  searchSessions,
+  readSession,
+  listSessions,
+  sessionsDirDefault,
+} from "../src/sessions.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -517,6 +524,120 @@ export default function (pi: ExtensionAPI) {
       recordUsage(params.id);
       const formatted = formatMemory(found, relevanceScore(found));
       return textResult(`Found memory ${params.id}:\n\n${formatted}`);
+    },
+  });
+
+  // ── Register: session_search tool ─────────────────────────────────────────
+
+  pi.registerTool({
+    name: "session_search",
+    label: "Session Search",
+    description: "Full-text search pi's past session transcripts (the .jsonl logs under ~/.pi/agent/sessions). Returns ranked BM25 hits with highlighted snippets. Use to recall what was already tried/said in earlier sessions; pull the verbatim window with session_read.",
+    promptSnippet: "session_search: Full-text search past pi session logs to recall what was already tried. Use session_read on a hit for verbatim context.",
+    parameters: Type.Object({
+      query: Type.String({ description: "Search keywords (matched against conversation text, BM25 ranked)" }),
+      limit: Type.Optional(Type.Number({ description: "Max hits (default 20)" })),
+      dir: Type.Optional(Type.String({ description: "Restrict to sessions whose cwd-slug dir name contains this substring (e.g. 'pi-memory')" })),
+    }),
+    async execute(
+      _id: string,
+      params: { query: string; limit?: number; dir?: string },
+      _sig: AbortSignal | undefined,
+      _up: AgentToolUpdateCallback<any> | undefined,
+      _ctx: ExtensionContext,
+    ): Promise<AgentToolResult<any>> {
+      const hits = await searchSessions(params.query, {
+        limit: params.limit ?? 20,
+        dirFilter: params.dir,
+      });
+      if (hits.length === 0) {
+        return textResult(`No matching session messages for "${params.query}".`);
+      }
+      const lines = hits.map(h =>
+        `[${h.session_id}] ${h.dir} | ${h.ts} | ${h.role} pos=${h.position}\n> ${h.snippet}`,
+      );
+      const hint = `\n\nUse session_read with the session file name and a position range to see the verbatim context. Session files: ${sessionsDirDefault()}.`;
+      return textResult(lines.join("\n\n") + hint);
+    },
+  });
+
+  // ── Register: session_read tool ───────────────────────────────────────────
+
+  pi.registerTool({
+    name: "session_read",
+    label: "Session Read",
+    description: "Read a verbatim line-range window of a pi session transcript (.jsonl). from/to are 0-based file line numbers (inclusive). Pass a bare basename from session_search or a full path.",
+    promptSnippet: "session_read: Read the verbatim lines of a past session transcript (use with ranges from session_search hits).",
+    parameters: Type.Object({
+      file: Type.String({ description: "Basename of a .jsonl session file (resolved against the sessions dir subdirs) or an absolute/relative path" }),
+      from: Type.Number({ description: "First file line number (0-based, inclusive)" }),
+      to: Type.Number({ description: "Last file line number (0-based, inclusive); capped at a 200-line window" }),
+    }),
+    async execute(
+      _id: string,
+      params: { file: string; from: number; to: number },
+      _sig: AbortSignal | undefined,
+      _up: AgentToolUpdateCallback<any> | undefined,
+      _ctx: ExtensionContext,
+    ): Promise<AgentToolResult<any>> {
+      let filePath = params.file;
+      // A bare basename resolves against each subdir of the sessions dir
+      // (first match wins); a path containing a separator is used as given.
+      if (path.basename(params.file) === params.file) {
+        const root = sessionsDirDefault();
+        let resolved = "";
+        try {
+          for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+            if (!ent.isDirectory()) continue;
+            const cand = path.join(root, ent.name, params.file);
+            if (fs.existsSync(cand)) { resolved = cand; break; }
+          }
+          if (!resolved) {
+            const direct = path.join(root, params.file);
+            if (fs.existsSync(direct)) resolved = direct;
+          }
+        } catch { /* sessions dir may not exist yet */ }
+        if (resolved) filePath = resolved;
+      }
+
+      let from = Math.max(0, Math.floor(params.from));
+      let to = Math.floor(params.to);
+      let clamped = false;
+      if (to - from > 200) { to = from + 199; clamped = true; }
+
+      const out = await readSession(filePath, from, to);
+      let text = out.length > 0 ? out : `No transcript window found for ${params.file} (lines ${from}-${to}).`;
+      if (clamped) text += `\n(range clamped to ${to - from + 1} lines; max window is 200 — request a narrower range)`;
+      return textResult(text);
+    },
+  });
+
+  // ── Register: session_list tool ───────────────────────────────────────────
+
+  pi.registerTool({
+    name: "session_list",
+    label: "Session List",
+    description: "List recent pi session transcripts (newest first) with their cwd-slug dir, session id, timestamp, message count, and byte size.",
+    promptSnippet: "session_list: List recent past session transcripts to pick one to read/search.",
+    parameters: Type.Object({
+      limit: Type.Optional(Type.Number({ description: "Max sessions to list (default 20)" })),
+    }),
+    async execute(
+      _id: string,
+      params: { limit?: number },
+      _sig: AbortSignal | undefined,
+      _up: AgentToolUpdateCallback<any> | undefined,
+      _ctx: ExtensionContext,
+    ): Promise<AgentToolResult<any>> {
+      const all = await listSessions();
+      const rows = all.slice(0, params.limit ?? 20);
+      if (rows.length === 0) {
+        return textResult("No session transcripts found.");
+      }
+      const lines = rows.map(s =>
+        `${s.dir} | ${s.session_id} | ${s.ts} | ${s.messages} msgs | ${s.bytes} B`,
+      );
+      return textResult(lines.join("\n"));
     },
   });
 
