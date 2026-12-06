@@ -18,6 +18,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import {
   storeMemory,
+  detectSessionFile,
   searchMemories,
   getMemoriesByProject,
   getRecentMemories,
@@ -147,6 +148,7 @@ export default function (pi: ExtensionAPI) {
         tags: [project, "session", now, ...(distilled ? ["distilled"] : []), ...(branch ? [branch] : [])],
         importance: 2,
         cwd,
+        sessionFile: detectSessionFile(process.env.PI_SESSION_ID),
       });
     }
 
@@ -273,6 +275,7 @@ export default function (pi: ExtensionAPI) {
         importance,
         due: params.due,
         cwd: ctx.cwd,
+        sessionFile: detectSessionFile(process.env.PI_SESSION_ID),
       });
 
       if (rejected) {

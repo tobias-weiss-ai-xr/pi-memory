@@ -698,3 +698,95 @@ describe("supersede-link integrity", () => {
     expect(repl.supersedes).toBeUndefined(); // points at a deleted entry → clear
   });
 });
+
+// ── sessionFile scent: curated memory → verbatim transcript ─────────────────
+// The index-over-logs pattern: every stored memory carries the absolute path of
+// the pi session JSONL it was distilled from, so a reader can recover the full
+// context one hop away from the lossy summary.
+
+describe("sessionFile scent", () => {
+  const scentDir = path.join(os.tmpdir(), `pi-scent-${process.pid}-${Date.now()}`);
+  const prevSessions = process.env.PI_SESSIONS_DIR;
+  const prevDomain = process.env.PI_MEMORY_DOMAIN;
+  const prevSessionId = process.env.PI_SESSION_ID;
+
+  // Force private domain so the scent tests never trip the privacy gate.
+  process.env.PI_MEMORY_DOMAIN = "private";
+
+  afterAll(() => {
+    fs.rmSync(scentDir, { recursive: true, force: true });
+    if (prevSessions === undefined) delete process.env.PI_SESSIONS_DIR;
+    else process.env.PI_SESSIONS_DIR = prevSessions;
+    if (prevDomain === undefined) delete process.env.PI_MEMORY_DOMAIN;
+    else process.env.PI_MEMORY_DOMAIN = prevDomain;
+    if (prevSessionId === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = prevSessionId;
+  });
+
+  it("storeMemory resolves sessionFile from PI_SESSIONS_DIR + PI_SESSION_ID", () => {
+    const uuid = "11111111-2222-3333-4444-555555555555";
+    const projDir = path.join(scentDir, "repo-myproj"); // dashed-cwd subdir
+    fs.mkdirSync(projDir, { recursive: true });
+    const file = path.join(projDir, `1700000000000_${uuid}.jsonl`);
+    fs.writeFileSync(file, "{}\n");
+
+    process.env.PI_SESSIONS_DIR = scentDir;
+    process.env.PI_SESSION_ID = uuid;
+    try {
+      const { entry } = storeMemory({
+        category: "insight",
+        topic: "scent-happy",
+        content: "the raw transcript lives one hop away",
+        cwd: "/repo/myproj",
+      });
+      expect(entry.sessionId).toBe(uuid);
+      expect(entry.sessionFile).toBe(file);
+    } finally {
+      delete process.env.PI_SESSION_ID;
+    }
+  });
+
+  it("no PI_SESSION_ID => sessionFile undefined", () => {
+    process.env.PI_SESSIONS_DIR = scentDir;
+    delete process.env.PI_SESSION_ID;
+    const { entry } = storeMemory({
+      category: "insight",
+      topic: "scent-noid",
+      content: "no session id, no scent",
+      cwd: "/repo/myproj",
+    });
+    expect(entry.sessionFile).toBeUndefined();
+  });
+
+  it("session id with no matching file => undefined (no throw)", () => {
+    process.env.PI_SESSIONS_DIR = scentDir;
+    process.env.PI_SESSION_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    try {
+      const { entry } = storeMemory({
+        category: "insight",
+        topic: "scent-missing",
+        content: "id set but no transcript on disk",
+        cwd: "/repo/myproj",
+      });
+      expect(entry.sessionFile).toBeUndefined();
+      // helper is likewise safe on an empty/nonexistent dir
+      expect(store.detectSessionFile("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", path.join(scentDir, "nope"))).toBeUndefined();
+    } finally {
+      delete process.env.PI_SESSION_ID;
+    }
+  });
+
+  it("updateMemory can set sessionFile", () => {
+    process.env.PI_SESSIONS_DIR = scentDir;
+    delete process.env.PI_SESSION_ID;
+    const { entry } = storeMemory({
+      category: "insight",
+      topic: "scent-update",
+      content: "backfill the scent later",
+      cwd: "/repo/myproj",
+    });
+    expect(entry.sessionFile).toBeUndefined();
+    const updated = store.updateMemory(entry.id, { sessionFile: "/abs/path.jsonl" });
+    expect(updated!.sessionFile).toBe("/abs/path.jsonl");
+  });
+});
