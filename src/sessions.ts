@@ -45,16 +45,19 @@ export interface SessionListing {
   bytes: number;
 }
 
-// ─── Lazy bun:sqlite wiring ──────────────────────────────────────────────────
-// WHY lazy: a top-level `import { Database } from "bun:sqlite"` throws under
-// Node. We memoize the class once resolved (tests run under Bun) and reuse a
-// single :memory: database for the lifetime of the process.
+// ─── Lazy node:sqlite wiring ─────────────────────────────────────────────────
+// WHY node:sqlite (not bun:sqlite): pi loads extensions under plain Node
+// (#!/usr/bin/env node), where `bun:sqlite` throws at import time; node:sqlite
+// (stable surface since Node 22) works under BOTH Node and Bun (bun test
+// emulates it). Verified 2026-12-04: FTS5 + snippet() + prepare/run/get/all
+// identical API in both runtimes. Lazy + memoized so module load stays cheap
+// and a missing runtime (Node < 22) only fails on first tool call.
 
 let _Database: any;
 async function db(): Promise<any> {
   if (!_Database) {
-    const m: any = await import("bun:sqlite");
-    _Database = m.Database;
+    const m: any = await import("node:sqlite");
+    _Database = m.DatabaseSync;
   }
   return _Database;
 }
